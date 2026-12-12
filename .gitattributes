@@ -1,0 +1,10 @@
+# Source-bound AI research must survive checkout without newline-induced drift.
+ai_entry_research.py text eol=lf
+# The MC2 manifest binds these exact checkout bytes, including line endings.
+scripts/render_pa_blind_daily_batch.py text eol=lf
+research/backtesting/hl_contract_batch_prices_2026-08-26.csv text eol=crlf
+research/backtesting/hl_large_prices_2026-08-27.csv text eol=crlf
+research/backtesting/hl_next_prices_2026-08-27.csv text eol=crlf
+research/backtesting/hl_next2_prices_2026-08-27.csv text eol=crlf
+research/backtesting/hl_next4_prices_2026-08-27.csv text eol=crlf
+research/backtesting/hl_next5_prices_2026-08-27.csv text eol=crlf
