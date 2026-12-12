@@ -12,7 +12,7 @@ from typing import Any
 
 import pandas as pd
 
-from .engine import ENGINE_VERSION, build_summary
+from .engine import ENGINE_VERSION, _read_replay_csv, build_summary
 
 
 CURRENT_METADATA_FIELDS = {
@@ -222,7 +222,7 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
         results_bytes = results_path.read_bytes()
         summary = _load_json(summary_bytes)
         metadata = _load_json(metadata_bytes)
-        results = pd.read_csv(BytesIO(results_bytes))
+        results = _read_replay_csv(BytesIO(results_bytes), "result")
     except (
         OSError,
         ValueError,
@@ -279,9 +279,14 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
             "summary_provenance missing field(s): " + ", ".join(missing_summary_provenance)
         )
 
-    if summary.get("run_metadata") != metadata:
+    # Metadata is copied verbatim, unlike recomputed floating-point statistics.
+    # Python dict equality alone also treats true as equal to 1.
+    metadata_equal = json.dumps(summary["run_metadata"], sort_keys=True) == json.dumps(
+        metadata, sort_keys=True
+    )
+    if not metadata_equal:
         issues.append("summary.json run_metadata does not equal run_metadata.json")
-    if metadata.get("result_row_count") != len(results):
+    if type(metadata["result_row_count"]) is not int or metadata["result_row_count"] != len(results):
         issues.append("metadata result_row_count does not equal results.csv row count")
     if summary.get("contract_count") != len(results):
         issues.append("summary contract_count does not equal results.csv row count")
@@ -292,6 +297,8 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
         issues.append("metadata engine_source is missing or empty")
     else:
         source_path = Path(source_value)
+        if not source_path.is_absolute():
+            source_path = directory / source_path
         if not source_path.is_file():
             issues.append("metadata engine_source file is unavailable")
         else:
@@ -373,7 +380,7 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
         "input_file_sha256": input_hashes,
         "results_file_sha256": results_hash,
         "result_set_sha256": roundtrip_result_set_hash,
-        "summary_metadata_equal": summary.get("run_metadata") == metadata,
+        "summary_metadata_equal": metadata_equal,
         "summary_provenance_columns_equal": summary_provenance.get("result_columns")
         == result_columns,
         "csv_summary_roundtrip": roundtrip_summary is not None and not any(

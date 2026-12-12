@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 from backtesting import Backtest, Strategy
 
+from pa_csv import checked_columns
 from pa_source_binding import require_source_snapshot, verify_source_snapshot
 
 
@@ -215,8 +216,10 @@ def _parse_date(value: Any, field: str) -> pd.Timestamp:
         raise ContractValidationError(f"{field} is required")
     try:
         timestamp = pd.Timestamp(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ContractValidationError(f"{field} is not a valid date: {value!r}") from exc
+    if pd.isna(timestamp):
+        raise ContractValidationError(f"{field} is not a valid date: {value!r}")
     if timestamp.tzinfo is not None:
         timestamp = timestamp.tz_localize(None)
     return timestamp.normalize()
@@ -691,6 +694,25 @@ def validate_contract(contract: BacktestContract, entry_reference: float | None 
         raise ContractValidationError(f"{contract.sample_id or '<unknown>'}: " + "; ".join(errors))
 
 
+def _read_replay_csv(source, kind: str) -> pd.DataFrame:
+    # Parse the header as data. Otherwise pandas renames duplicate columns,
+    # infers an index from extra fields, and treats compact dates as epoch ns.
+    error = ContractValidationError if kind == "contract" else ValueError
+    try:
+        raw = pd.read_csv(source, header=None, dtype=str, engine="python")
+    except pd.errors.EmptyDataError as exc:
+        raise error(f"{kind} CSV contains no rows or columns") from exc
+    except pd.errors.ParserError as exc:
+        raise error(f"malformed {kind} CSV: {exc}") from exc
+    try:
+        columns = checked_columns(map(_as_string, raw.iloc[0]), kind)
+    except ValueError as exc:
+        raise error(str(exc)) from exc
+    if len(raw) == 1:
+        raise error(f"{kind} CSV contains no rows")
+    return raw.iloc[1:].set_axis(columns, axis=1).reset_index(drop=True)
+
+
 def _normalise_price_columns(frame: pd.DataFrame) -> pd.DataFrame:
     rename: dict[str, str] = {}
     for column in frame.columns:
@@ -708,10 +730,7 @@ def _normalise_price_columns(frame: pd.DataFrame) -> pd.DataFrame:
 def load_prices(path: str | Path, default_symbol: str | None = None) -> pd.DataFrame:
     """Load a combined or single-symbol OHLCV CSV for the replay engine."""
 
-    try:
-        frame = _normalise_price_columns(pd.read_csv(path))
-    except pd.errors.EmptyDataError as exc:
-        raise ValueError("price CSV contains no rows or columns") from exc
+    frame = _normalise_price_columns(_read_replay_csv(path, "price"))
     required = {"Date", "Open", "High", "Low", "Close"}
     missing = sorted(required - set(frame.columns))
     if missing:
@@ -767,11 +786,7 @@ def load_prices(path: str | Path, default_symbol: str | None = None) -> pd.DataF
 def load_contracts(path: str | Path) -> list[BacktestContract]:
     """Load and validate the pre-outcome contract CSV."""
 
-    try:
-        frame = pd.read_csv(path)
-    except pd.errors.EmptyDataError as exc:
-        raise ContractValidationError("contract CSV contains no rows or columns") from exc
-    frame.columns = [str(column).strip() for column in frame.columns]
+    frame = _read_replay_csv(path, "contract")
     missing = sorted(REQUIRED_CONTRACT_COLUMNS - set(frame.columns))
     if missing:
         raise ContractValidationError(f"contract CSV is missing required columns: {missing}")
@@ -805,8 +820,6 @@ def load_contracts(path: str | Path) -> list[BacktestContract]:
         seen_ids.add(sample_identity)
         seen_contract_families.add(contract_family)
         contracts.append(contract)
-    if not contracts:
-        raise ContractValidationError("contract CSV contains no rows")
     return contracts
 
 

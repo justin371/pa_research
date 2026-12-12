@@ -268,13 +268,28 @@ class ReviewFixTests(unittest.TestCase):
                         self.assertIsNone(result["realized_R"])
                         self.assertEqual(build_summary([result])["completed_trade_count"], 0)
 
+    def test_output_paths_reject_matching_file_identity_even_with_distinct_names(self):
+        # Exercise the identity check even where the OS forbids creating links.
+        with TemporaryDirectory() as temp:
+            source = Path(temp) / "contracts.csv"
+            output = Path(temp) / "results.csv"
+            source.touch()
+            output.touch()
+            with patch.object(Path, "samefile", autospec=True, return_value=True) as samefile:
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    engine_module._check_output_paths([source], [output])
+                samefile.assert_called_once_with(output, source)
+
     def test_cli_rejects_hardlink_alias_and_preserves_source_bytes(self):
         with TemporaryDirectory() as temp:
             directory = Path(temp)
             contracts = directory / "contracts.csv"
             shutil.copyfile(EXAMPLES / "contracts.example.csv", contracts)
             alias = directory / "results.csv"
-            os.link(contracts, alias)
+            try:
+                os.link(contracts, alias)
+            except PermissionError as exc:
+                self.skipTest(f"hardlink creation unavailable: {exc}")
             before = contracts.read_bytes()
             with self.assertRaisesRegex(ValueError, "overlap"):
                 main(["--prices", str(EXAMPLES / "prices.example.csv"),

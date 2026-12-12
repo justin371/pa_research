@@ -43,6 +43,44 @@ def create_current_artifact(output_dir: Path) -> None:
 
 
 class PaResearchArtifactValidatorTests(unittest.TestCase):
+    def test_numeric_identities_survive_replay_and_validation(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            for kind in ("prices", "contracts"):
+                text = (BACKTEST_ROOT / f"{kind}.example.csv").read_text(encoding="utf-8")
+                text = (text.replace("PA-EX-001", "007").replace("PA-EX", "000001")
+                        .replace("EXAMPLE-LINEAGE-001", "0003").replace("2026-01-", "202601"))
+                (root / f"{kind}.csv").write_text(text, encoding="utf-8")
+            output = root / "artifact"
+            with contextlib.redirect_stdout(io.StringIO()):
+                replay_main(["--prices", str(root / "prices.csv"), "--contracts", str(root / "contracts.csv"),
+                             "--output-dir", str(output)])
+            row = pd.read_csv(output / "results.csv", dtype=str).iloc[0]
+            self.assertEqual((row.sample_id, row.symbol, row.lineage_id), ("007", "000001", "0003"))
+            self.assertEqual(row.decision_date, "2026-01-02")
+            self.assertEqual(row.fill_status, "filled")
+            self.assertEqual(validate_artifact(output)["status"], "current_valid")
+
+    def test_relative_engine_source_and_boolean_row_count(self):
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "artifact"
+            create_current_artifact(root)
+            metadata_path, summary_path = root / "run_metadata.json", root / "summary.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            shutil.copyfile(metadata["engine_source"], root / "engine.py")
+            metadata["engine_source"] = "engine.py"
+            summary["run_metadata"] = metadata
+            summary_path.write_text(json.dumps(summary), encoding="utf-8")
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            self.assertEqual(validate_artifact(root)["status"], "current_valid")
+            metadata["result_row_count"] = True
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            report = validate_artifact(root)
+            self.assertEqual(report["status"], "invalid")
+            self.assertFalse(report["checks"]["summary_metadata_equal"])
+            self.assertTrue(any("result_row_count" in issue for issue in report["issues"]))
+
     def test_current_artifact_is_valid_and_unchanged(self):
         with TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir) / "output"

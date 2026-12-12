@@ -38,10 +38,22 @@ PA Research 是一个只读、视觉优先的 Price Action 研究仓库。它记
 
 统一边界：`v0.x` 规则/合同与回放引擎 `0.3.15` 均只属于 PA Research 研究层（`PA Research only`），不是 Codex Trading 生产规则；`no-new-positive` 和 `validated win-rate: not-computable` 保持不变，`60%` 仅是待检验目标；不创建量化扫描器，不连接 Execution Agent。
 
-## 文档校验
+## 本地验证
 
-只读运行本地合同、索引、链接和边界校验：
+在仓库根目录、已激活的 Python 虚拟环境中运行。完整测试需要 PowerShell 7（`pwsh`）。
 
 ```powershell
-powershell -NoProfile -File .\scripts\validate_pa_research_docs.ps1
+python -m pip install -r requirements-backtesting.txt
+python -m unittest discover -s tests
+pwsh -NoProfile -File .\scripts\validate_pa_research_docs.ps1
 ```
+
+如需单独检查[人工冻结合同回放](research/backtesting/README.md)，可用仓库自带示例。每次生成新的临时目录，保留原有结果。
+
+```powershell
+$out = Join-Path ([IO.Path]::GetTempPath()) ("pa-replay-" + [guid]::NewGuid())
+python scripts/pa_research_backtest.py --prices research/backtesting/prices.example.csv --contracts research/backtesting/contracts.example.csv --output-dir $out
+python scripts/validate_pa_research_artifact.py $out
+```
+
+价格与合同 CSV 应使用唯一列名，建议日期写为 `YYYY-MM-DD`。证券代码和样本编号按文本保存，`000001` 与 `1` 是不同标识。若导出工具已经删掉前导零，请从原始数据重新导出。校验结果 `current_valid` 仅表示回放文件通过一致性检查，不能据此推断策略胜率。

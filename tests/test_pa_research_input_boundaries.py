@@ -71,6 +71,34 @@ class PaResearchInputBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-finite OHLCV"):
             load_prices(csv)
 
+    def test_price_loader_preserves_numeric_symbols_and_calendar_dates(self):
+        prices = load_prices(StringIO(
+            "ticker,date,open,high,low,close\n"
+            "000001,20260102,9,10,8,9\n"
+            "1,20260102,8,10,8,9\n"
+        ))
+        self.assertEqual(prices["Symbol"].tolist(), ["000001", "1"])
+        self.assertEqual(prices.index.strftime("%Y-%m-%d").tolist(), ["2026-01-02"] * 2)
+
+    def test_price_loader_rejects_ambiguous_columns_and_implicit_index(self):
+        header = "Symbol,Date,Open,High,Low,Close"
+        row = "PA-EX,2026-01-02,9,10,8,9"
+        for text in (f"{header},Close\n{row},10", f"{header},ticker\n{row},OTHER",
+                     f"{header}\nOTHER,{row}", header):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                load_prices(StringIO(text))
+
+    def test_contract_rejects_conflicting_sources_and_invalid_dates(self):
+        original = (REPO_ROOT / "research/backtesting/contracts.example.csv").read_text(encoding="utf-8")
+        for duplicate in ("label_source", " label_source "):
+            text = original.replace("label_source,", f"label_source,{duplicate},").replace(
+                "human_chart_review,", "human_chart_review,ai_chart_review,"
+            )
+            with self.subTest(duplicate=duplicate), self.assertRaisesRegex(ContractValidationError, "duplicate"):
+                load_contracts(StringIO(text))
+        with self.assertRaisesRegex(ContractValidationError, "decision_date"):
+            load_contracts(StringIO(original.replace("2026-01-02", "NaT")))
+
     def test_empty_inputs_raise_project_specific_errors(self):
         with self.assertRaisesRegex(ValueError, "price CSV contains no rows or columns"):
             load_prices(StringIO(""))
