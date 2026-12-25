@@ -127,6 +127,11 @@ def _read_table(filename: str) -> tuple[tuple[str, ...], list[list[str]], list[d
     return header, raw_rows, rows
 
 
+def _write_utf8(path: Path, content: str) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(content)
+
+
 class PaResearchIntakeSchemaConsistencyTests(unittest.TestCase):
     def test_each_intake_has_exact_schema_complete_values_and_resolvable_source(self):
         specs = (
@@ -266,7 +271,7 @@ class PaResearchIntakeSchemaConsistencyTests(unittest.TestCase):
                 index for index, line in enumerate(lines) if line.startswith("BOP-UNIFIED-NKE-20251028,")
             )
             lines[target_index] = lines[target_index].rsplit(",", 1)[0]
-            intake_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
+            _write_utf8(intake_path, "\n".join(lines) + "\n")
             result = run_docs_validator(fixture_root)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(
@@ -313,11 +318,10 @@ class PaResearchIntakeSchemaConsistencyTests(unittest.TestCase):
                 comment_only["intake_id"],
                 source_case=comment_only["source_case"],
             )
-            (fixture_root / comment_only["source_case"]).write_text(
+            _write_utf8(
+                fixture_root / comment_only["source_case"],
                 f"<!-- # {comment_only['symbol']} {comment_only['decision_date']}\n"
                 f"symbol: US.{comment_only['symbol']} -->\n",
-                encoding="utf-8",
-                newline="",
             )
             rewrite(
                 BOP_FILE,
@@ -363,10 +367,9 @@ class PaResearchIntakeSchemaConsistencyTests(unittest.TestCase):
                 positive.stdout,
             )
 
-            schema_path.write_text(
+            _write_utf8(
+                schema_path,
                 original.replace(canonical_token, f"<!-- {canonical_token} -->"),
-                encoding="utf-8",
-                newline="",
             )
             negative = run_validator()
             self.assertNotEqual(negative.returncode, 0)

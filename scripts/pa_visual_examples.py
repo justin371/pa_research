@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRY = REPO_ROOT / "knowledge" / "brooks_visual_examples.json"
-REQUIRED_FIELDS = {
+REQUIRED_FIELDS: dict[str, type] = {
     "id": str,
     "title": str,
     "concepts": list,
@@ -22,7 +23,7 @@ REQUIRED_FIELDS = {
 IMAGE_FIELDS = ("local_image_paths", "image_paths", "image_path")
 
 
-def _validate_entry(entry, index):
+def _validate_entry(entry: Any, index: int) -> None:
     if not isinstance(entry, dict):
         raise ValueError(f"entry {index} must be an object")
     for field, expected in REQUIRED_FIELDS.items():
@@ -44,18 +45,19 @@ def _validate_entry(entry, index):
         if field not in entry:
             continue
         value = entry[field]
-        if field == "image_path":
-            valid = isinstance(value, str)
-        else:
-            valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        valid = (
+            isinstance(value, str)
+            if field == "image_path"
+            else isinstance(value, list) and all(isinstance(item, str) for item in value)
+        )
         if not valid:
             raise ValueError(f"entry {index} field {field!r} has the wrong type")
 
 
-def _validate_entries(entries):
+def _validate_entries(entries: Any) -> list[dict[str, Any]]:
     if not isinstance(entries, list):
         raise ValueError("registry entries must be a JSON array")
-    ids = set()
+    ids: set[str] = set()
     for index, entry in enumerate(entries):
         _validate_entry(entry, index)
         if entry["id"] in ids:
@@ -64,38 +66,43 @@ def _validate_entries(entries):
     return entries
 
 
-def load_registry(path=DEFAULT_REGISTRY):
+def load_registry(path: str | Path = DEFAULT_REGISTRY) -> list[dict[str, Any]]:
     """Load and validate a JSON array, or an object containing ``entries``."""
-    path = Path(path)
+    registry_path = Path(path)
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(registry_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"could not read registry {path}: {exc}") from exc
+        raise ValueError(f"could not read registry {registry_path}: {exc}") from exc
     if isinstance(document, dict):
         document = document.get("entries")
     return _validate_entries(document)
 
 
-def search_registry(entries, query=None):
+def search_registry(
+    entries: Sequence[dict[str, Any]], query: str | None = None
+) -> list[dict[str, Any]]:
     """Return matching entries in registry order; an empty query returns all."""
-    entries = _validate_entries(entries)
+    validated = _validate_entries(list(entries))
     if query is None or not str(query).strip():
-        return list(entries)
+        return list(validated)
     if not isinstance(query, str):
         raise TypeError("query must be text")
     tokens = query.casefold().split()
-    matches = []
-    for entry in entries:
-        haystack = " ".join(
-            [entry["id"], entry["title"], entry["contrast_note"], *entry["concepts"]]
-        ).casefold()
-        if all(token in haystack for token in tokens):
-            matches.append(entry)
-    return matches
+    return [
+        entry
+        for entry in validated
+        if all(
+            token
+            in " ".join(
+                [entry["id"], entry["title"], entry["contrast_note"], *entry["concepts"]]
+            ).casefold()
+            for token in tokens
+        )
+    ]
 
 
-def _declared_image_paths(entry):
-    paths = []
+def _declared_image_paths(entry: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
     for field in IMAGE_FIELDS:
         value = entry.get(field)
         if isinstance(value, str):
@@ -105,9 +112,9 @@ def _declared_image_paths(entry):
     return paths
 
 
-def _available_image_paths(entry, registry_path):
+def _available_image_paths(entry: dict[str, Any], registry_path: str | Path) -> list[str]:
     root = Path(registry_path).resolve().parent
-    available = []
+    available: list[str] = []
     for raw_path in _declared_image_paths(entry):
         path = Path(raw_path)
         candidate = path if path.is_absolute() else root / path
@@ -118,8 +125,10 @@ def _available_image_paths(entry, registry_path):
     return available
 
 
-def _output_entries(entries, registry_path):
-    output = []
+def _output_entries(
+    entries: Sequence[dict[str, Any]], registry_path: str | Path
+) -> list[dict[str, Any]]:
+    output: list[dict[str, Any]] = []
     for entry in entries:
         item = dict(entry)
         if any(field in entry for field in IMAGE_FIELDS):
@@ -128,11 +137,11 @@ def _output_entries(entries, registry_path):
     return output
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--query", help="case-insensitive text to find")
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         entries = search_registry(load_registry(args.registry), args.query)
         result = _output_entries(entries, args.registry)

@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
-import errno
 import hashlib
 from io import BytesIO, TextIOWrapper
 import json
@@ -26,13 +25,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Iterable, Sequence
 
-import matplotlib
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import matplotlib  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.patches import Rectangle  # noqa: E402
+import numpy as np  # noqa: E402
 
-from pa_source_binding import require_source_snapshot, verify_source_snapshot
+from pa_research_backtest._fs import (  # noqa: E402
+    publish_directory_no_replace as _publish_directory_no_replace,
+    sha256_bytes,
+    sha256_file as _sha256_file,
+)
+from pa_source_binding import require_source_snapshot, verify_source_snapshot  # noqa: E402
 
 
 REQUIRED_COLUMNS = {"Symbol", "Date", "Open", "High", "Low", "Close", "Volume"}
@@ -44,6 +52,9 @@ _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _WINDOWS_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
 }
+_UP_COLOR = "#17823b"
+_DOWN_COLOR = "#c23b3b"
+_EMA_COLORS = {20: "#1f77b4", 50: "#ff8c00", 200: "#6a3d9a"}
 
 
 def _positive_integer(value: object, field: str) -> int:
@@ -67,8 +78,6 @@ def _neutral_png_filename(value: object, sample_id: str) -> str:
 def _repository_relative_file(repo_root: Path, value: object, field: str) -> Path:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError(f"{field} must be a non-empty repository-relative path")
-    # Manifest paths use one portable POSIX-style namespace. This rejects NTFS
-    # alternate streams, UNC/device spellings and names that Windows normalizes.
     if "\\" in value or ":" in value:
         raise ValueError(f"{field} must use a portable repository-relative CSV path")
     components = value.split("/")
@@ -94,14 +103,6 @@ def _repository_relative_file(repo_root: Path, value: object, field: str) -> Pat
     if not resolved_path.is_file():
         raise ValueError(f"{field} must identify an existing regular CSV file")
     return resolved_path
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -138,7 +139,7 @@ def _opened_handle_path(file_descriptor: int) -> Path | None:
 
 def _read_source_snapshot(repo_root: Path, price_file: Path, field: str) -> SourceSnapshot:
     resolved_root = repo_root.resolve()
-    before = price_file.stat(follow_symlinks=False)
+    before = price_file.lstat()
     if not stat.S_ISREG(before.st_mode):
         raise ValueError(f"{field} must identify an existing regular CSV file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -148,7 +149,10 @@ def _read_source_snapshot(repo_root: Path, price_file: Path, field: str) -> Sour
         raise ValueError(f"{field} could not be opened as a regular file") from exc
     try:
         opened = os.fstat(descriptor)
-        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+            before.st_dev,
+            before.st_ino,
+        ):
             raise ValueError(f"{field} changed while it was being opened")
         opened_path = _opened_handle_path(descriptor)
         if opened_path is not None:
@@ -160,7 +164,7 @@ def _read_source_snapshot(repo_root: Path, price_file: Path, field: str) -> Sour
             descriptor = -1
             data = handle.read()
             after_read = os.fstat(handle.fileno())
-        after = price_file.stat(follow_symlinks=False)
+        after = price_file.lstat()
         identity = (opened.st_dev, opened.st_ino)
         if (
             (after_read.st_dev, after_read.st_ino) != identity
@@ -171,7 +175,7 @@ def _read_source_snapshot(repo_root: Path, price_file: Path, field: str) -> Sour
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    return SourceSnapshot(price_file, data, hashlib.sha256(data).hexdigest())
+    return SourceSnapshot(price_file, data, sha256_bytes(data))
 
 
 def _text_reader(source: Path | SourceSnapshot):
@@ -194,15 +198,18 @@ def _canonical_decimal(value: str, field: str) -> str:
     return format(number.normalize(), "f")
 
 
-def source_window_fingerprint(price_file: Path | SourceSnapshot, symbol: str, cutoff: date, window_size: int) -> tuple[int, str]:
+def source_window_fingerprint(
+    price_file: Path | SourceSnapshot, symbol: str, cutoff: date, window_size: int
+) -> tuple[int, str]:
     rows: list[tuple[date, str]] = []
     label = _source_label(price_file)
+    target_symbol = symbol.strip().upper()
     with _text_reader(price_file) as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames is None or not REQUIRED_COLUMNS.issubset(reader.fieldnames):
             raise ValueError(f"{label}: missing required OHLCV columns")
         for row_number, row in enumerate(reader, start=2):
-            if row["Symbol"].strip().upper() != symbol:
+            if row["Symbol"].strip().upper() != target_symbol:
                 continue
             session_date = date.fromisoformat(row["Date"])
             if session_date > cutoff:
@@ -220,7 +227,7 @@ def source_window_fingerprint(price_file: Path | SourceSnapshot, symbol: str, cu
     rows.sort(key=lambda item: item[0])
     visible = rows[-window_size:]
     payload = "\n".join(normalized for _, normalized in visible).encode("utf-8")
-    return len(visible), hashlib.sha256(payload).hexdigest()
+    return len(visible), sha256_bytes(payload)
 
 
 @dataclass(frozen=True)
@@ -243,17 +250,18 @@ def _finite_float(value: str, field: str) -> float:
 
 def load_symbol_bars(price_file: Path | SourceSnapshot, symbol: str) -> list[DailyBar]:
     label = _source_label(price_file)
+    target_symbol = symbol.upper()
     with _text_reader(price_file) as handle:
         reader = csv.DictReader(handle)
         missing = REQUIRED_COLUMNS.difference(reader.fieldnames or [])
         if missing:
             raise ValueError(f"{label}: missing columns {sorted(missing)}")
-        bars = []
+        bars: list[DailyBar] = []
         for row in reader:
-            if row["Symbol"].strip().upper() != symbol.upper():
+            if row["Symbol"].strip().upper() != target_symbol:
                 continue
             bar = DailyBar(
-                symbol=symbol.upper(),
+                symbol=target_symbol,
                 session_date=date.fromisoformat(row["Date"]),
                 open=_finite_float(row["Open"], "Open"),
                 high=_finite_float(row["High"], "High"),
@@ -286,57 +294,24 @@ def _approved_label_hidden_id(sample_id: object, symbol: str, identity_hidden: b
     return not identity_hidden and match is not None and match.group(1) == symbol
 
 
-def _publish_directory_no_replace(staging_root: Path, output_dir: Path) -> None:
-    source = str(staging_root)
-    destination = str(output_dir)
-    if os.name == "nt":
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        move_file = kernel32.MoveFileW
-        move_file.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
-        move_file.restype = ctypes.c_int
-        if not move_file(source, destination):
-            error = ctypes.get_last_error()
-            if error in {80, 183}:
-                raise FileExistsError(error, ctypes.FormatError(error), destination)
-            raise OSError(error, ctypes.FormatError(error), destination)
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform.startswith("linux"):
-        rename_no_replace = getattr(libc, "renameat2", None)
-        if rename_no_replace is None:
-            raise OSError(errno.ENOTSUP, "atomic no-replace directory publication is unavailable")
-        rename_no_replace.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename_no_replace.restype = ctypes.c_int
-        result = rename_no_replace(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
-    elif sys.platform == "darwin":
-        rename_no_replace = getattr(libc, "renamex_np", None)
-        if rename_no_replace is None:
-            raise OSError(errno.ENOTSUP, "atomic no-replace directory publication is unavailable")
-        rename_no_replace.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        rename_no_replace.restype = ctypes.c_int
-        result = rename_no_replace(os.fsencode(source), os.fsencode(destination), 0x00000004)
-    else:
-        raise OSError(errno.ENOTSUP, "atomic no-replace directory publication is unavailable")
-    if result != 0:
-        error = ctypes.get_errno()
-        if error in {errno.EEXIST, errno.ENOTEMPTY}:
-            raise FileExistsError(error, os.strerror(error), destination)
-        raise OSError(error, os.strerror(error), destination)
-
-
 def ema(values: Sequence[float], period: int) -> list[float]:
     if period <= 0:
         raise ValueError("EMA period must be positive")
     if not values:
         return []
     alpha = 2.0 / (period + 1.0)
+    one_minus_alpha = 1.0 - alpha
     result = [float(values[0])]
+    prev = result[0]
     for value in values[1:]:
-        result.append(alpha * float(value) + (1.0 - alpha) * result[-1])
+        prev = alpha * float(value) + one_minus_alpha * prev
+        result.append(prev)
     return result
 
 
-def deterministic_index(symbol: str, row_count: int, seed: str, minimum_context: int, minimum_future: int) -> int:
+def deterministic_index(
+    symbol: str, row_count: int, seed: str, minimum_context: int, minimum_future: int
+) -> int:
     _positive_integer(row_count, "row_count")
     _positive_integer(minimum_context, "minimum_context_bars")
     _positive_integer(minimum_future, "minimum_hidden_future_bars")
@@ -355,11 +330,15 @@ def explicit_cutoff_index(bars: Sequence[DailyBar], cutoff_date: str) -> int:
     return matches[0]
 
 
+def _tick_positions(bar_count: int, maximum: int) -> list[int]:
+    count = min(maximum, bar_count)
+    return sorted({round(index * (bar_count - 1) / max(1, count - 1)) for index in range(count)})
+
+
 def _set_date_ticks(axis: plt.Axes, bars: Sequence[DailyBar], maximum: int = 9) -> None:
     if not bars:
         return
-    count = min(maximum, len(bars))
-    positions = sorted({round(index * (len(bars) - 1) / max(1, count - 1)) for index in range(count)})
+    positions = _tick_positions(len(bars), maximum)
     axis.set_xticks(positions)
     axis.set_xticklabels([bars[index].session_date.isoformat() for index in positions], rotation=30, ha="right")
 
@@ -368,8 +347,7 @@ def _relative_tick_spec(bars: Sequence[DailyBar], maximum: int = 9) -> tuple[lis
     """Return identity-neutral bar offsets ending at T0."""
     if not bars:
         return [], []
-    count = min(maximum, len(bars))
-    positions = sorted({round(index * (len(bars) - 1) / max(1, count - 1)) for index in range(count)})
+    positions = _tick_positions(len(bars), maximum)
     labels = ["T0" if index == len(bars) - 1 else f"T-{len(bars) - 1 - index}" for index in positions]
     return positions, labels
 
@@ -398,34 +376,43 @@ def _chart_title(
 
 
 def _plot_price(axis: plt.Axes, bars: Sequence[DailyBar], ema_series: dict[int, Sequence[float]]) -> None:
-    body_width = 0.66
-    for index, bar in enumerate(bars):
-        rising = bar.close >= bar.open
-        color = "#17823b" if rising else "#c23b3b"
-        axis.vlines(index, bar.low, bar.high, color=color, linewidth=0.65, alpha=0.9)
-        bottom = min(bar.open, bar.close)
-        height = max(abs(bar.close - bar.open), max(abs(bar.close), 1.0) * 0.00025)
-        axis.add_patch(
-            Rectangle(
-                (index - body_width / 2.0, bottom),
-                body_width,
-                height,
-                facecolor=color,
-                edgecolor=color,
-                linewidth=0.45,
-                alpha=0.9,
-            )
+    count = len(bars)
+    indices = np.arange(count, dtype=float)
+    opens = np.fromiter((bar.open for bar in bars), dtype=float, count=count)
+    highs = np.fromiter((bar.high for bar in bars), dtype=float, count=count)
+    lows = np.fromiter((bar.low for bar in bars), dtype=float, count=count)
+    closes = np.fromiter((bar.close for bar in bars), dtype=float, count=count)
+
+    rising = closes >= opens
+    bottoms = np.minimum(opens, closes)
+    heights = np.maximum(np.abs(closes - opens), np.maximum(np.abs(closes), 1.0) * 0.00025)
+
+    for mask, color in ((rising, _UP_COLOR), (~rising, _DOWN_COLOR)):
+        if not np.any(mask):
+            continue
+        x = indices[mask]
+        axis.vlines(x, lows[mask], highs[mask], color=color, linewidth=0.65, alpha=0.9)
+        axis.bar(
+            x,
+            heights[mask],
+            bottom=bottoms[mask],
+            width=0.66,
+            color=color,
+            edgecolor=color,
+            linewidth=0.45,
+            alpha=0.9,
+            align="center",
         )
-    colors = {20: "#1f77b4", 50: "#ff8c00", 200: "#6a3d9a"}
+
     for period, values in ema_series.items():
-        axis.plot(range(len(bars)), values, color=colors[period], linewidth=1.0, label=f"EMA{period}")
+        axis.plot(indices, values, color=_EMA_COLORS[period], linewidth=1.0, label=f"EMA{period}")
     axis.grid(True, alpha=0.16)
     axis.legend(loc="upper left", ncol=3, fontsize=8, frameon=False)
     axis.set_ylabel("Price")
 
 
 def _plot_volume(axis: plt.Axes, bars: Sequence[DailyBar]) -> None:
-    colors = ["#17823b" if bar.close >= bar.open else "#c23b3b" for bar in bars]
+    colors = [_UP_COLOR if bar.close >= bar.open else _DOWN_COLOR for bar in bars]
     axis.bar(range(len(bars)), [bar.volume for bar in bars], color=colors, width=0.68, alpha=0.55)
     axis.grid(True, alpha=0.12)
     axis.set_ylabel("Volume")
@@ -450,6 +437,7 @@ def render_sample(
         raise ValueError("local_chart_bars must not exceed daily_chart_bars")
     if output_file.exists() or output_file.is_symlink():
         raise FileExistsError(f"refusing to overwrite chart: {output_file}; use a new output directory")
+
     context = list(bars[: cutoff_index + 1])
     closes = [bar.close for bar in context]
     full_emas = {period: ema(closes, period) for period in (20, 50, 200)}
@@ -461,8 +449,6 @@ def render_sample(
     daily_emas = {period: values[daily_start:] for period, values in full_emas.items()}
     local_emas = {period: values[local_start:] for period, values in full_emas.items()}
 
-    # Reserve space for both date/relative ticks and the context xlabel before
-    # the local panel. Applies only to new renders; frozen PNGs are unchanged.
     figure = plt.figure(figsize=(18, 11), dpi=140, layout="constrained")
     grid = figure.add_gridspec(4, 1, height_ratios=(3.8, 0.9, 3.8, 0.9), hspace=0.08)
     daily_price = figure.add_subplot(grid[0, 0])
@@ -492,8 +478,6 @@ def render_sample(
         daily_volume.set_xlabel("Historical completed Daily bars only")
         local_volume.set_xlabel("Local detail; no pattern, entry, stop, target, or result annotation")
 
-    # Finish encoding before touching the destination. Exclusive creation also
-    # protects a file that appeared after preflight; frozen charts are immutable.
     try:
         with BytesIO() as buffer:
             figure.savefig(buffer, format="png", bbox_inches="tight")
@@ -529,6 +513,7 @@ def render_manifest(manifest_path: Path, repo_root: Path, output_dir: Path) -> l
     source_binding_required = manifest.get("source_binding_required", False)
     if not isinstance(source_binding_required, bool):
         raise ValueError("source_binding_required must be boolean")
+
     renderer_source_snapshot = None
     if source_binding_required:
         renderer_source_path = Path(__file__).resolve(strict=True)
@@ -538,30 +523,30 @@ def render_manifest(manifest_path: Path, repo_root: Path, output_dir: Path) -> l
             renderer_source_path,
             "renderer source",
         )
+        verify_source_snapshot(renderer_source_snapshot, "renderer source")
         expected_renderer_sha256 = manifest.get("renderer_source_sha256")
         if not isinstance(expected_renderer_sha256, str) or _SHA256.fullmatch(expected_renderer_sha256) is None:
             raise ValueError("renderer_source_sha256 must be a lowercase SHA-256 digest")
         if renderer_source_snapshot.sha256 != expected_renderer_sha256:
             raise ValueError("renderer_source_sha256 does not match the current renderer")
-    seen_ids = set()
-    seen_chart_files = set()
-    seen_evidence = set()
-    source_snapshots: dict[Path, SourceSnapshot] = {}
-    plans = []
+
     samples = manifest.get("samples")
     if not isinstance(samples, list) or not samples:
         raise ValueError("samples must be a non-empty list")
 
-    # Preflight all evidence identities before creating any image. Renaming a
-    # sample or copying the CSV cannot make the same symbol/cutoff independent.
+    seen_evidence: set[tuple[str, date]] = set()
     for sample in samples:
         evidence_key = (sample["symbol"].strip().upper(), date.fromisoformat(sample["cutoff_date"]))
         if evidence_key in seen_evidence:
             raise ValueError(f"duplicate symbol/cutoff evidence: {evidence_key}")
         seen_evidence.add(evidence_key)
 
-    # Validate every sample, source boundary and destination before the first
-    # render. A malformed late row must not produce an apparently usable prefix.
+    seen_ids: set[str] = set()
+    seen_chart_files: set[str] = set()
+    source_snapshots: dict[Path, SourceSnapshot] = {}
+    bars_cache: dict[tuple[Path, str], list[DailyBar]] = {}
+    plans: list[tuple[list[DailyBar], int, str, str]] = []
+
     for sample in samples:
         sample_id = sample["sample_id"]
         if sample_id in seen_ids:
@@ -582,11 +567,13 @@ def render_manifest(manifest_path: Path, repo_root: Path, output_dir: Path) -> l
         if chart_file.name.casefold() in seen_chart_files:
             raise ValueError(f"duplicate chart_file: {chart_file.name}")
         seen_chart_files.add(chart_file.name.casefold())
+
         price_file = _repository_relative_file(repo_root, sample.get("price_file"), f"{sample_id}: price_file")
         snapshot = source_snapshots.get(price_file)
         if snapshot is None:
             snapshot = _read_source_snapshot(repo_root, price_file, f"{sample_id}: price_file")
             source_snapshots[price_file] = snapshot
+
         if source_binding_required:
             expected_source_sha256 = sample.get("source_file_sha256")
             expected_window_sha256 = sample.get("source_window_sha256")
@@ -603,8 +590,15 @@ def render_manifest(manifest_path: Path, repo_root: Path, output_dir: Path) -> l
             )
             if actual_rows != expected_window_rows or actual_window_sha256 != expected_window_sha256:
                 raise ValueError(f"{sample_id}: frozen source window binding does not match price_file")
-        bars = load_symbol_bars(snapshot, symbol)
+
+        cache_key = (price_file, symbol)
+        bars = bars_cache.get(cache_key)
+        if bars is None:
+            bars = load_symbol_bars(snapshot, symbol)
+            bars_cache[cache_key] = bars
+
         if selection_mode == "deterministic_cutoff":
+            assert isinstance(seed, str)
             cutoff_index = deterministic_index(symbol, len(bars), seed, minimum_context, minimum_future)
             expected_cutoff = bars[cutoff_index].session_date.isoformat()
             if sample["cutoff_date"] != expected_cutoff:
@@ -617,19 +611,15 @@ def render_manifest(manifest_path: Path, repo_root: Path, output_dir: Path) -> l
             raise ValueError(f"{sample_id}: context/future boundary failed")
         plans.append((bars, cutoff_index, sample_id, chart_file.name))
 
-    # Encode the entire batch in a sibling directory on the destination volume.
-    # One platform-native atomic no-replace operation publishes it; no partial
-    # final prefix is exposed and no per-file rollback can delete foreign data.
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".pa-blind-render-", dir=output_dir.parent) as staging_directory:
         staging_root = Path(staging_directory)
         for bars, cutoff_index, display_id, chart_name in plans:
-            staged_file = staging_root / chart_name
             render_sample(
                 bars,
                 cutoff_index,
                 display_id,
-                staged_file,
+                staging_root / chart_name,
                 daily_window,
                 local_window,
                 identity_hidden=identity_hidden,
