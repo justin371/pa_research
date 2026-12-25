@@ -5,7 +5,11 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EXECUTABLE_ROOTS = (REPO_ROOT / "pa_research_backtest", REPO_ROOT / "scripts")
+EXECUTABLE_ROOTS = (
+    REPO_ROOT / "pa_research_backtest",
+    REPO_ROOT / "pa_research_expert",
+    REPO_ROOT / "scripts",
+)
 BLOCKED_IMPORT_ROOTS = {
     "alpaca",
     "binance",

@@ -137,12 +137,12 @@ class SchemaEngineValidatorDriftTests(unittest.TestCase):
 
     def test_result_evidence_status_includes_engine_non_trade_state(self):
         schema = read(SCHEMA)
-        engine_source = read(REPO_ROOT / "pa_research_backtest" / "engine.py")
+        replay_source = read(REPO_ROOT / "pa_research_backtest" / "replay.py")
         self.assertIn(
             "evidence_status: comparable / excluded / excluded_incomplete_horizon / excluded_ambiguous / observation_only / not-a-trade",
             schema,
         )
-        self.assertIn('evidence_status = "not-a-trade"', engine_source)
+        self.assertIn('evidence_status = "not-a-trade"', replay_source)
         self.assertIn("`evidence_status: not-a-trade` 是 engine 对 no-fill、opening-skip 或 not-traded", schema)
         self.assertEqual(engine.TRADE_RESULTS, {"win", "loss", "scratch"})
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 from io import BytesIO
 import json
 import math
@@ -12,7 +11,9 @@ from typing import Any
 
 import pandas as pd
 
-from .engine import ENGINE_VERSION, build_summary
+from ._fs import canonical_csv_sha256, sha256_bytes, sha256_file
+from .contracts import ENGINE_VERSION
+from .summary import build_summary
 
 
 CURRENT_METADATA_FIELDS = {
@@ -107,25 +108,6 @@ REQUIRED_RESULT_COLUMNS = {
     "ambiguous_intrabar",
 }
 
-# Every field emitted by build_summary is derived from the result rows and
-# must round-trip. Do not maintain a partial allowlist: a renamed/new statistic
-# could otherwise escape validation (including None-vs-missing comparisons).
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _canonical_result_set_sha256(payload: bytes) -> str:
-    """Hash the exact emitted CSV after normalizing platform line endings."""
-
-    canonical = payload.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return hashlib.sha256(canonical).hexdigest()
-
 
 def _values_equal(left: Any, right: Any) -> bool:
     if isinstance(left, bool) or isinstance(right, bool):
@@ -159,27 +141,76 @@ def _load_json(payload: bytes) -> dict[str, Any]:
     return value
 
 
-def _historical_result(
-    artifact_dir: Path,
-    *,
-    engine_version: Any,
-    historical_reasons: list[str],
-    missing_metadata_fields: list[str],
-    missing_summary_fields: list[str],
-    missing_result_columns: list[str],
-    row_count: int | None,
-) -> dict[str, Any]:
-    return {
-        "status": "historical_incomplete",
-        "artifact_dir": str(artifact_dir),
-        "engine_version": engine_version,
-        "row_count": row_count,
-        "historical_reasons": historical_reasons,
-        "missing_metadata_fields": missing_metadata_fields,
-        "missing_summary_fields": missing_summary_fields,
-        "missing_result_columns": missing_result_columns,
-        "issues": [],
-    }
+def _check_historical_schema(
+    metadata: dict[str, Any],
+    summary: dict[str, Any],
+    results: pd.DataFrame,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    missing_metadata = _missing_fields(metadata, CURRENT_METADATA_FIELDS)
+    missing_summary = _missing_fields(summary, CURRENT_SUMMARY_FIELDS)
+    missing_result_columns = sorted(REQUIRED_RESULT_COLUMNS - set(results.columns))
+    historical_reasons: list[str] = []
+    if missing_metadata:
+        historical_reasons.append("metadata predates the current artifact schema")
+    if missing_summary:
+        historical_reasons.append("summary predates the current artifact schema")
+    if missing_result_columns:
+        historical_reasons.append("results.csv predates the current result schema")
+    metadata_engine = metadata.get("engine_version")
+    summary_engine = summary.get("engine_version")
+    if metadata_engine != ENGINE_VERSION:
+        historical_reasons.append(
+            f"metadata engine_version={metadata_engine!r} is not current {ENGINE_VERSION!r}"
+        )
+    if summary_engine != ENGINE_VERSION:
+        historical_reasons.append(
+            f"summary engine_version={summary_engine!r} is not current {ENGINE_VERSION!r}"
+        )
+    return historical_reasons, missing_metadata, missing_summary, missing_result_columns
+
+
+def _verify_file_hashes(
+    directory: Path,
+    metadata: dict[str, Any],
+    issues: list[str],
+) -> tuple[str | None, dict[str, str | None]]:
+    source_hash: str | None = None
+    source_value = metadata.get("engine_source")
+    if not isinstance(source_value, str) or not source_value.strip():
+        issues.append("metadata engine_source is missing or empty")
+    else:
+        source_path = Path(source_value)
+        if not source_path.is_file():
+            issues.append("metadata engine_source file is unavailable")
+        else:
+            try:
+                source_hash = sha256_file(source_path)
+            except OSError as exc:
+                issues.append(f"cannot hash metadata engine_source: {exc}")
+            if source_hash is not None and metadata.get("engine_source_sha256") != source_hash:
+                issues.append("metadata engine_source_sha256 does not match engine_source")
+
+    input_hashes: dict[str, str | None] = {}
+    for field in ("price_file", "contract_file"):
+        input_hashes[field] = None
+        raw_path = metadata.get(field)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            issues.append(f"metadata {field} is missing or empty")
+            continue
+        source_path = Path(raw_path)
+        if not source_path.is_absolute():
+            source_path = directory / source_path
+        if not source_path.is_file():
+            issues.append(f"metadata {field} file is unavailable; input provenance is unverified")
+            continue
+        try:
+            input_hashes[field] = sha256_file(source_path)
+        except OSError as exc:
+            issues.append(f"cannot hash metadata {field}: {exc}")
+            continue
+        if metadata.get(f"{field}_sha256") != input_hashes[field]:
+            issues.append(f"metadata {field}_sha256 does not match {field}")
+    return source_hash, input_hashes
 
 
 def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
@@ -205,7 +236,7 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
     summary_path = directory / "summary.json"
     metadata_path = directory / "run_metadata.json"
     missing_files = [
-        str(path.name)
+        path.name
         for path in (results_path, summary_path, metadata_path)
         if not path.is_file()
     ]
@@ -215,8 +246,6 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
 
     try:
         # Bind every parse and digest to one byte snapshot per artifact file.
-        # Reopening a path later would permit a concurrent replacement to make
-        # parsed rows and authenticated bytes refer to different versions.
         summary_bytes = summary_path.read_bytes()
         metadata_bytes = metadata_path.read_bytes()
         results_bytes = results_path.read_bytes()
@@ -236,36 +265,24 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
 
     result["row_count"] = int(len(results))
     result["engine_version"] = metadata.get("engine_version", summary.get("engine_version"))
-    missing_metadata = _missing_fields(metadata, CURRENT_METADATA_FIELDS)
-    missing_summary = _missing_fields(summary, CURRENT_SUMMARY_FIELDS)
-    missing_result_columns = sorted(REQUIRED_RESULT_COLUMNS - set(results.columns))
-    historical_reasons: list[str] = []
-    if missing_metadata:
-        historical_reasons.append("metadata predates the current artifact schema")
-    if missing_summary:
-        historical_reasons.append("summary predates the current artifact schema")
-    if missing_result_columns:
-        historical_reasons.append("results.csv predates the current result schema")
-    metadata_engine = metadata.get("engine_version")
-    summary_engine = summary.get("engine_version")
-    if metadata_engine != ENGINE_VERSION:
-        historical_reasons.append(
-            f"metadata engine_version={metadata_engine!r} is not current {ENGINE_VERSION!r}"
-        )
-    if summary_engine != ENGINE_VERSION:
-        historical_reasons.append(
-            f"summary engine_version={summary_engine!r} is not current {ENGINE_VERSION!r}"
-        )
+    (
+        historical_reasons,
+        missing_metadata,
+        missing_summary,
+        missing_result_columns,
+    ) = _check_historical_schema(metadata, summary, results)
     if historical_reasons:
-        return _historical_result(
-            directory,
-            engine_version=result["engine_version"],
-            historical_reasons=historical_reasons,
-            missing_metadata_fields=missing_metadata,
-            missing_summary_fields=missing_summary,
-            missing_result_columns=missing_result_columns,
-            row_count=len(results),
-        )
+        return {
+            "status": "historical_incomplete",
+            "artifact_dir": str(directory),
+            "engine_version": result["engine_version"],
+            "row_count": len(results),
+            "historical_reasons": historical_reasons,
+            "missing_metadata_fields": missing_metadata,
+            "missing_summary_fields": missing_summary,
+            "missing_result_columns": missing_result_columns,
+            "issues": [],
+        }
 
     issues: list[str] = []
     result["issues"] = issues
@@ -286,63 +303,25 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
     if summary.get("contract_count") != len(results):
         issues.append("summary contract_count does not equal results.csv row count")
 
-    source_hash: str | None = None
-    source_value = metadata.get("engine_source")
-    if not isinstance(source_value, str) or not source_value.strip():
-        issues.append("metadata engine_source is missing or empty")
-    else:
-        source_path = Path(source_value)
-        if not source_path.is_file():
-            issues.append("metadata engine_source file is unavailable")
-        else:
-            try:
-                source_hash = _sha256_file(source_path)
-            except OSError as exc:
-                issues.append(f"cannot hash metadata engine_source: {exc}")
-            if source_hash is not None and metadata.get("engine_source_sha256") != source_hash:
-                issues.append("metadata engine_source_sha256 does not match engine_source")
-
-    input_hashes: dict[str, str | None] = {}
-    for field in ("price_file", "contract_file"):
-        input_hashes[field] = None
-        source_value = metadata.get(field)
-        if not isinstance(source_value, str) or not source_value.strip():
-            issues.append(f"metadata {field} is missing or empty")
-            continue
-        source_path = Path(source_value)
-        # Relative metadata paths belong to the artifact, never the caller's
-        # working directory. Missing sources cannot establish current validity;
-        # keep the artifact intact and report the absent provenance explicitly.
-        if not source_path.is_absolute():
-            source_path = directory / source_path
-        if not source_path.is_file():
-            issues.append(f"metadata {field} file is unavailable; input provenance is unverified")
-            continue
-        try:
-            input_hashes[field] = _sha256_file(source_path)
-        except OSError as exc:
-            issues.append(f"cannot hash metadata {field}: {exc}")
-            continue
-        if metadata.get(f"{field}_sha256") != input_hashes[field]:
-            issues.append(f"metadata {field}_sha256 does not match {field}")
+    source_hash, input_hashes = _verify_file_hashes(directory, metadata, issues)
 
     result_columns = list(results.columns)
     if summary_provenance.get("result_columns") != result_columns:
         issues.append("summary_provenance result_columns do not equal results.csv columns")
 
-    results_hash = hashlib.sha256(results_bytes).hexdigest()
+    results_hash = sha256_bytes(results_bytes)
     if metadata.get("results_file_sha256") != results_hash:
         issues.append("metadata results_file_sha256 does not match results.csv")
     if summary.get("results_file_sha256") != results_hash:
         issues.append("summary results_file_sha256 does not match results.csv")
 
-    roundtrip_records = results.to_dict(orient="records")
     try:
-        roundtrip_summary = build_summary(roundtrip_records)
+        roundtrip_summary = build_summary(results.to_dict(orient="records"))
     except (TypeError, ValueError, KeyError) as exc:
         issues.append(f"cannot rebuild summary from results.csv: {exc}")
         roundtrip_summary = None
-    roundtrip_result_set_hash = _canonical_result_set_sha256(results_bytes)
+
+    roundtrip_result_set_hash = canonical_csv_sha256(results_bytes)
     if metadata.get("result_set_sha256") != roundtrip_result_set_hash:
         issues.append("metadata result_set_sha256 does not match CSV round-trip")
     if summary.get("result_set_sha256") != roundtrip_result_set_hash:
@@ -376,9 +355,8 @@ def validate_artifact(artifact_dir: str | Path) -> dict[str, Any]:
         "summary_metadata_equal": summary.get("run_metadata") == metadata,
         "summary_provenance_columns_equal": summary_provenance.get("result_columns")
         == result_columns,
-        "csv_summary_roundtrip": roundtrip_summary is not None and not any(
-            issue.startswith("CSV round-trip") for issue in issues
-        ),
+        "csv_summary_roundtrip": roundtrip_summary is not None
+        and not any(issue.startswith("CSV round-trip") for issue in issues),
     }
     return result
 

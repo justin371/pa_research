@@ -1,0 +1,3 @@
+# Keep CSV data files LF-normalized across Windows, macOS, and Linux so
+# byte-level source_file_sha256 provenance digests match identically on all OSes.
+*.csv text eol=lf

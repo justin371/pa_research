@@ -1,9 +1,13 @@
-"""Isolated fixtures for the documentation validator's integration tests."""
+"""Isolated fixtures and cross-platform validator runners for PA Research tests."""
+
+from __future__ import annotations
 
 from contextlib import contextmanager
+import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -25,14 +29,27 @@ def isolated_repo():
         yield root
 
 
-def run_docs_validator(root):
-    """Use the project's PowerShell 7 runtime; keep every failure diagnostic."""
+def load_script_module(name: str, path: Path):
+    """Load a standalone script file as a module under an explicit name."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_docs_validator(root: Path) -> subprocess.CompletedProcess[str]:
+    """Run the cross-platform Python documentation validator."""
+    command = [
+        sys.executable,
+        str(root / "scripts" / "validate_pa_research_docs.py"),
+        "--repo-root",
+        str(root),
+    ]
     return subprocess.run(
-        [
-            "pwsh", "-NoProfile", "-File",
-            str(root / "scripts" / "validate_pa_research_docs.ps1"),
-            "-RepoRoot", str(root),
-        ],
+        command,
         capture_output=True,
         text=True,
         encoding="utf-8",

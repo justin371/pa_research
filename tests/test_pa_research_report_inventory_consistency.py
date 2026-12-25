@@ -16,7 +16,7 @@ HISTORICAL_AUDIT_ENGINE_SHA256 = "49afdf1649d33a911397509a1a9431edcab1ce4519399e
 
 
 def _persisted_replay_artifacts(root: Path) -> list[Path]:
-    return [
+    return sorted(
         path
         for path in root.rglob("*")
         if path.is_file()
@@ -25,7 +25,7 @@ def _persisted_replay_artifacts(root: Path) -> list[Path]:
             part.casefold() in EXCLUDED_INVENTORY_PARTS
             for part in path.relative_to(root).parts
         )
-    ]
+    )
 
 
 class PaResearchReportInventoryConsistencyTests(unittest.TestCase):

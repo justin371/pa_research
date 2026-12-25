@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import csv
 from copy import deepcopy
 import hashlib
