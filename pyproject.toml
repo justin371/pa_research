@@ -10,4 +10,4 @@ readme = "README.md"
 requires-python = ">=3.9"
 
 [tool.setuptools.packages.find]
-include = ["pa_research_backtest*", "pa_research_expert*"]
+include = ["pa_research_backtest*", "pa_research_expert*", "pa_research_screener*"]
