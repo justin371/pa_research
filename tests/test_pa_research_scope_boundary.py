@@ -8,6 +8,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXECUTABLE_ROOTS = (
     REPO_ROOT / "pa_research_backtest",
     REPO_ROOT / "pa_research_expert",
+    REPO_ROOT / "pa_research_screener",
     REPO_ROOT / "scripts",
 )
 BLOCKED_IMPORT_ROOTS = {
@@ -27,6 +28,13 @@ BLOCKED_IMPORT_ROOTS = {
     "websocket",
 }
 
+# Only the dedicated read-only public OHLCV fetcher may import stdlib `urllib`
+# for historical Daily bars; broker, order, and execution imports remain blocked everywhere.
+READ_ONLY_MARKET_FETCH_MODULES = {
+    Path("pa_research_screener/market_fetch.py"),
+}
+READ_ONLY_ALLOWED_IMPORTS = {"urllib"}
+
 
 def imported_roots(path: Path) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -41,12 +49,15 @@ def imported_roots(path: Path) -> set[str]:
 
 class PaResearchScopeBoundaryTests(unittest.TestCase):
     def test_executable_code_has_no_external_market_or_execution_imports(self):
-        violations = {
-            f"{path.relative_to(REPO_ROOT)}: {root}"
-            for directory in EXECUTABLE_ROOTS
-            for path in directory.rglob("*.py")
-            for root in imported_roots(path) & BLOCKED_IMPORT_ROOTS
-        }
+        violations = set()
+        for directory in EXECUTABLE_ROOTS:
+            for path in directory.rglob("*.py"):
+                rel = path.relative_to(REPO_ROOT)
+                blocked = BLOCKED_IMPORT_ROOTS
+                if rel in READ_ONLY_MARKET_FETCH_MODULES:
+                    blocked = BLOCKED_IMPORT_ROOTS - READ_ONLY_ALLOWED_IMPORTS
+                for root in imported_roots(path) & blocked:
+                    violations.add(f"{rel}: {root}")
         self.assertEqual(violations, set())
 
     def test_backtesting_dependencies_are_research_only_and_pinned(self):
