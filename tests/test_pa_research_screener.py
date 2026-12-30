@@ -1229,6 +1229,64 @@ class PaResearchScreenerTests(unittest.TestCase):
             self.assertIn("pattern_leaderboard", summary)
             self.assertEqual(len(summary["results_file_sha256"]), 64)
 
+    def test_p2_counter_weekly_mtf_gate_blocks_and_opt_out(self):
+        # 120-bar strong bullish uptrend -> Weekly bias is decisively bullish.
+        closes = [100.0 + i * 0.6 for i in range(120)]
+        bars = _make_bars(closes, start="2025-01-02", volume=6_000_000.0)
+        as_of = pd.Timestamp(bars.index[-1]).strftime("%Y-%m-%d")
+        snap = analyze_symbol_as_of(
+            "MTF_GATE",
+            bars,
+            as_of,
+            repo_root=REPO_ROOT,
+            config=PrefilterConfig(min_bars=60, include_weekly_context=True),
+        )
+        assert snap is not None
+        assert snap.weekly_context is not None
+        self.assertEqual(snap.weekly_context["weekly_bias"], "bullish")
+
+        # Counter-trend Daily SHORT against bullish Weekly must be gated to valid_no_trade by default.
+        counter_rev = VisionReview(
+            symbol="MTF_GATE",
+            as_of_date=as_of,
+            label_source="ai_visual_review",
+            reviewer_id="test_ai_v1",
+            chart_sha256="a" * 64,
+            market_cycle="broad_bull_channel",
+            direction="short",
+            primary_pattern="H3_L3",
+            internal_label="L3",
+            order_branch="stop_confirmation",
+            signal_bar_offset=0,
+            stop_zone_hint=float(bars["High"].iloc[-1]) + 0.5,
+            obstacle_zone_hint=float(bars["Low"].iloc[-1]) - 10.0,
+            confidence=0.80,
+            visual_evidence="Counter-trend wedge test against strong bullish Weekly trend.",
+            competing_hypothesis="Weekly bull trend likely resumes and traps shorts.",
+            invalidation_condition="Break above signal bar high invalidates short.",
+        )
+        sel_blocked, eval_blocked = select_candidates(
+            {"MTF_GATE": bars},
+            {"MTF_GATE": snap},
+            [counter_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_weekly_mtf=True),
+        )
+        self.assertEqual(len(sel_blocked), 0)
+        self.assertEqual(eval_blocked[0].decision, "valid_no_trade")
+        self.assertTrue(
+            any(r.startswith("counter_weekly_trend:") for r in eval_blocked[0].decision_reasons)
+        )
+
+        # Opting out via block_counter_weekly_mtf=False allows it cleanly.
+        sel_allowed, eval_allowed = select_candidates(
+            {"MTF_GATE": bars},
+            {"MTF_GATE": snap},
+            [counter_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_weekly_mtf=False),
+        )
+        self.assertEqual(len(sel_allowed), 1)
+        self.assertEqual(eval_allowed[0].decision, "actionable")
+
 
 if __name__ == "__main__":
     unittest.main()

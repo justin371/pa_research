@@ -72,6 +72,7 @@ class BenchmarkConfig:
     min_space_r: float = 1.0
     min_confidence: float = 0.45
     enforce_hl_ema_gate: bool = True
+    block_counter_weekly_mtf: bool = True
     require_two_year_for_actionable: bool = False
     default_rr_target: float = 2.0
     max_hold_bars: int = 15
@@ -163,6 +164,7 @@ def run_rolling_blind_benchmark(
         min_space_r=cfg.min_space_r,
         min_confidence=cfg.min_confidence,
         enforce_hl_ema_gate=cfg.enforce_hl_ema_gate,
+        block_counter_weekly_mtf=cfg.block_counter_weekly_mtf,
         require_two_year_for_actionable=cfg.require_two_year_for_actionable,
         default_rr_target=cfg.default_rr_target,
         max_hold_bars=cfg.max_hold_bars,

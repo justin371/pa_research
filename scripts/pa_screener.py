@@ -284,6 +284,7 @@ def _run_select(args: argparse.Namespace) -> dict:
         min_space_r=args.min_space_r,
         min_confidence=args.min_confidence,
         enforce_hl_ema_gate=not args.no_hl_ema_gate,
+        block_counter_weekly_mtf=not args.allow_counter_weekly,
         require_two_year_for_actionable=args.strict_2y,
         default_rr_target=args.rr_target,
         max_hold_bars=args.max_hold_bars,
@@ -864,6 +865,7 @@ def _run_benchmark(args: argparse.Namespace) -> dict:
         min_space_r=args.min_space_r,
         min_confidence=args.min_confidence,
         enforce_hl_ema_gate=not args.no_hl_ema_gate,
+        block_counter_weekly_mtf=not args.allow_counter_weekly,
         require_two_year_for_actionable=args.strict_2y,
         default_rr_target=args.rr_target,
         max_hold_bars=args.max_hold_bars,
@@ -945,6 +947,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sel.add_argument("--min-space-r", type=float, default=1.0)
     p_sel.add_argument("--min-confidence", type=float, default=0.45)
     p_sel.add_argument("--no-hl-ema-gate", action="store_true")
+    p_sel.add_argument("--allow-counter-weekly", action="store_true", help="Do not gate out counter-Weekly MTF setups")
     p_sel.add_argument("--strict-2y", action="store_true")
     p_sel.add_argument("--rr-target", type=float, default=2.0)
     p_sel.add_argument("--max-hold-bars", type=int, default=15)
@@ -987,6 +990,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--min-space-r", type=float, default=1.0)
     p_run.add_argument("--min-confidence", type=float, default=0.45)
     p_run.add_argument("--no-hl-ema-gate", action="store_true")
+    p_run.add_argument("--allow-counter-weekly", action="store_true")
     p_run.add_argument("--rr-target", type=float, default=2.0)
     p_run.add_argument("--max-hold-bars", type=int, default=15)
     p_run.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
@@ -1155,6 +1159,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--min-space-r", type=float, default=1.0)
     p_bm.add_argument("--min-confidence", type=float, default=0.45)
     p_bm.add_argument("--no-hl-ema-gate", action="store_true")
+    p_bm.add_argument("--allow-counter-weekly", action="store_true", help="Include counter-Weekly MTF setups in benchmark")
     p_bm.add_argument("--strict-2y", action="store_true")
     p_bm.add_argument("--rr-target", type=float, default=2.0)
     p_bm.add_argument("--max-hold-bars", type=int, default=15)
