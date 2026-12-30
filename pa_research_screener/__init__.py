@@ -26,13 +26,22 @@ from pa_research_screener.market_context import (
     enrich_metadata_with_context,
 )
 from pa_research_screener.models import (
+    ALL_ACTIVE_PATTERNS,
     AiReplayContract,
+    PHASE1_ACTIVE_PATTERNS,
+    PHASE2_ACTIVE_PATTERNS,
     PatternHint,
     QuantSnapshot,
     SCREENER_VERSION,
     ScreenedCandidate,
     SnappedGeometry,
     VisionReview,
+)
+from pa_research_screener.multi_timeframe import (
+    WeeklyContext,
+    analyze_weekly_context,
+    evaluate_mtf_alignment,
+    resample_daily_to_weekly_causal,
 )
 from pa_research_screener.prefilter import PrefilterConfig, analyze_symbol_as_of, run_prefilter
 from pa_research_screener.replay_adapter import (
@@ -76,6 +85,7 @@ from pa_research_screener.web_pipeline import (
 )
 
 __all__ = [
+    "ALL_ACTIVE_PATTERNS",
     "ALL_CONTEXT_ETFS",
     "AiReplayContract",
     "AiReplayValidationError",
@@ -84,6 +94,8 @@ __all__ = [
     "DEFAULT_US_LIQUID_UNIVERSE",
     "EXPANDED_US_LIQUID_UNIVERSE",
     "MARKET_BENCHMARK_ETFS",
+    "PHASE1_ACTIVE_PATTERNS",
+    "PHASE2_ACTIVE_PATTERNS",
     "PatternHint",
     "PrefilterConfig",
     "QuantSnapshot",
@@ -99,15 +111,18 @@ __all__ = [
     "WebGeometrySummary",
     "WebScreenedCandidate",
     "WebSelectionConfig",
+    "WeeklyContext",
     "alignment_for_direction",
     "analyze_etf_regime",
     "analyze_symbol_as_of",
+    "analyze_weekly_context",
     "build_ai_replay_summary",
     "build_chart_url",
     "build_vision_packet",
     "build_web_capture_plan",
     "compute_market_and_sector_regimes",
     "enrich_metadata_with_context",
+    "evaluate_mtf_alignment",
     "export_selection_bundle",
     "export_web_selection_bundle",
     "get_cache_stats",
@@ -125,6 +140,7 @@ __all__ = [
     "normalize_watchlist_token",
     "replay_ai_contract",
     "replay_ai_contracts",
+    "resample_daily_to_weekly_causal",
     "resolve_as_of_date",
     "run_heuristic_baseline_reviewer",
     "run_prefilter",

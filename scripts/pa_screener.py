@@ -112,6 +112,7 @@ def _run_prepare(args: argparse.Namespace) -> Path:
         require_pattern_hint=args.require_hint,
         max_candidates=args.max_candidates,
         enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        max_phase=args.max_phase,
     )
     passed, all_snaps = run_prefilter(
         universe,
@@ -136,6 +137,7 @@ def _run_prepare(args: argparse.Namespace) -> Path:
             daily_window=args.daily_window,
             local_window=args.local_window,
             identity_hidden=args.identity_hidden,
+            include_weekly_panel=args.with_weekly_panel,
         )
         rel_chart = str(chart_path.relative_to(out_dir)).replace("\\", "/")
         packet_items.append((snap, rel_chart, sha))
@@ -454,6 +456,7 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
         require_pattern_hint=not args.include_no_hint,
         max_candidates=args.max_candidates,
         enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        max_phase=args.max_phase,
     )
     passed, all_snaps = run_prefilter(
         fetched.universe,
@@ -475,6 +478,7 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
                 chart_path,
                 daily_window=args.daily_window,
                 local_window=args.local_window,
+                include_weekly_panel=args.with_weekly_panel,
             )
             rel_chart = str(chart_path.relative_to(out_dir)).replace("\\", "/")
         else:
@@ -518,8 +522,13 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
         ]
         for snap in passed
     }
+    snap_map_fs = {snap.symbol: snap for snap in passed}
     for target in web_plan["targets"]:
+        snap = snap_map_fs.get(target["symbol"])
         target["stage1_hints"] = hint_map.get(target["symbol"], [])
+        if snap is not None:
+            target["mtf_alignment"] = snap.mtf_alignment
+            target["weekly_context"] = snap.weekly_context
     plan_path = out_dir / "web_capture_plan.json"
     plan_path.write_text(json.dumps(web_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -700,6 +709,7 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
         require_pattern_hint=not args.include_no_hint,
         max_candidates=args.max_candidates,
         enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        max_phase=args.max_phase,
     )
     passed, all_snaps = run_prefilter(
         scan_universe,
@@ -726,6 +736,7 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
                 chart_path,
                 daily_window=args.daily_window,
                 local_window=args.local_window,
+                include_weekly_panel=args.with_weekly_panel,
             )
             rel_chart = str(chart_path.relative_to(out_dir)).replace("\\", "/")
         else:
@@ -767,6 +778,8 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
             target["sector_state"] = snap.metadata.sector_state
             target["market_state"] = snap.metadata.market_state
             target["earnings_within_3_sessions"] = snap.metadata.earnings_within_3_sessions
+            target["mtf_alignment"] = snap.mtf_alignment
+            target["weekly_context"] = snap.weekly_context
             target["stage1_hints"] = [
                 {
                     "pattern": h.pattern,
@@ -844,6 +857,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--daily-window", type=int, default=504)
     p_prep.add_argument("--local-window", type=int, default=120)
     p_prep.add_argument("--identity-hidden", action="store_true")
+    p_prep.add_argument("--max-phase", type=int, choices=[1, 2], default=2, help="Pattern phase (1=core 5, 2=all 16)")
+    p_prep.add_argument("--with-weekly-panel", action="store_true", help="Include causal Weekly top panel in PNG charts")
 
     # --- review ---
     p_rev = sub.add_parser("review", help="Stage 2: run heuristic/external reviewer or validate AI reviews")
@@ -898,6 +913,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--daily-window", type=int, default=504)
     p_run.add_argument("--local-window", type=int, default=120)
     p_run.add_argument("--identity-hidden", action="store_true")
+    p_run.add_argument("--max-phase", type=int, choices=[1, 2], default=2)
+    p_run.add_argument("--with-weekly-panel", action="store_true")
     p_run.add_argument("--reviewer", choices=["heuristic", "external"], default="heuristic")
     p_run.add_argument("--vision-cmd", default=None)
     p_run.add_argument("--timeout-sec", type=int, default=300)
@@ -971,6 +988,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("--daily-window", type=int, default=504)
     p_fs.add_argument("--local-window", type=int, default=120)
     p_fs.add_argument("--no-charts", action="store_true")
+    p_fs.add_argument("--max-phase", type=int, choices=[1, 2], default=2)
+    p_fs.add_argument("--with-weekly-panel", action="store_true")
 
     # --- futu-login (OAuth 2.1 + PKCE interactive login with auto-refresh store) ---
     p_fl = sub.add_parser(
@@ -1035,6 +1054,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ck.add_argument("--daily-window", type=int, default=504)
     p_ck.add_argument("--local-window", type=int, default=120)
     p_ck.add_argument("--no-charts", action="store_true")
+    p_ck.add_argument("--max-phase", type=int, choices=[1, 2], default=2)
+    p_ck.add_argument("--with-weekly-panel", action="store_true")
 
     # --- market-context (causal SPY/QQQ/IWM + Sector ETF background) ---
     p_mc = sub.add_parser(

@@ -17,6 +17,7 @@ from pa_research_backtest._fs import sha256_bytes
 from pa_research_screener.data_loader import slice_as_of
 from pa_research_screener.features import compute_ema
 from pa_research_screener.models import ScreenedCandidate
+from pa_research_screener.multi_timeframe import resample_daily_to_weekly_causal
 
 
 _UP_COLOR = "#17823b"
@@ -108,8 +109,10 @@ def render_review_chart(
     daily_window: int = 504,
     local_window: int = 120,
     identity_hidden: bool = False,
+    include_weekly_panel: bool = False,
+    weekly_window: int = 104,
 ) -> str:
-    """Render an outcome-hidden dual-window Daily PNG strictly <= as_of_date.
+    """Render an outcome-hidden Daily (or Weekly+Daily) PNG strictly <= as_of_date.
 
     Returns the lowercase SHA-256 hex digest of the written PNG bytes.
     """
@@ -127,34 +130,79 @@ def render_review_chart(
     daily_emas = {p: vals[d_start:] for p, vals in full_emas.items()}
     local_emas = {p: vals[l_start:] for p, vals in full_emas.items()}
 
+    weekly_df = pd.DataFrame()
+    weekly_emas: dict[int, np.ndarray] = {}
+    is_partial_week = False
+    if include_weekly_panel:
+        weekly_full, is_partial_week = resample_daily_to_weekly_causal(context, as_of_date)
+        if len(weekly_full) >= 4:
+            w_closes = weekly_full["Close"].to_numpy(dtype=float)
+            w_full_emas = {p: compute_ema(w_closes, p) for p in (20, 50)}
+            w_start = max(0, len(weekly_full) - weekly_window)
+            weekly_df = weekly_full.iloc[w_start:]
+            weekly_emas = {p: vals[w_start:] for p, vals in w_full_emas.items()}
+
     cutoff_str = pd.Timestamp(context.index[-1]).strftime("%Y-%m-%d")
-    fig = plt.figure(figsize=(16, 10), dpi=130, layout="constrained")
-    grid = fig.add_gridspec(4, 1, height_ratios=(3.8, 0.9, 3.8, 0.9), hspace=0.08)
-    ax_dp = fig.add_subplot(grid[0, 0])
-    ax_dv = fig.add_subplot(grid[1, 0], sharex=ax_dp)
-    ax_lp = fig.add_subplot(grid[2, 0])
-    ax_lv = fig.add_subplot(grid[3, 0], sharex=ax_lp)
-
-    _plot_candles(ax_dp, daily_df, daily_emas)
-    _plot_volume(ax_dv, daily_df)
-    _plot_candles(ax_lp, local_df, local_emas)
-    _plot_volume(ax_lv, local_df)
-
     heading = (
-        f"BLIND-REVIEW | Daily | identity & dates hidden | outcome hidden"
+        f"BLIND-REVIEW | {'Weekly+Daily' if not weekly_df.empty else 'Daily'} | identity & dates hidden | outcome hidden"
         if identity_hidden
-        else f"{symbol} | Daily cutoff {cutoff_str} | outcome hidden"
+        else f"{symbol} | {'Weekly+Daily' if not weekly_df.empty else 'Daily'} cutoff {cutoff_str} | outcome hidden"
     )
-    ax_dp.set_title(
-        f"{heading}\nTop: last {len(daily_df)} completed bars; Bottom: last {len(local_df)} completed bars",
-        fontsize=11,
-    )
-    plt.setp(ax_dp.get_xticklabels(), visible=False)
-    plt.setp(ax_lp.get_xticklabels(), visible=False)
-    _set_ticks(ax_dv, list(daily_df.index), identity_hidden=identity_hidden)
-    _set_ticks(ax_lv, list(local_df.index), identity_hidden=identity_hidden)
-    ax_dv.set_xlabel("Completed Daily bars (context window)")
-    ax_lv.set_xlabel("Completed Daily bars (local detail; no pattern/outcome annotation)")
+
+    if not weekly_df.empty:
+        fig = plt.figure(figsize=(16, 13.5), dpi=130, layout="constrained")
+        grid = fig.add_gridspec(6, 1, height_ratios=(3.0, 0.75, 3.4, 0.8, 3.4, 0.8), hspace=0.08)
+        ax_wp = fig.add_subplot(grid[0, 0])
+        ax_wv = fig.add_subplot(grid[1, 0], sharex=ax_wp)
+        ax_dp = fig.add_subplot(grid[2, 0])
+        ax_dv = fig.add_subplot(grid[3, 0], sharex=ax_dp)
+        ax_lp = fig.add_subplot(grid[4, 0])
+        ax_lv = fig.add_subplot(grid[5, 0], sharex=ax_lp)
+
+        _plot_candles(ax_wp, weekly_df, weekly_emas)
+        _plot_volume(ax_wv, weekly_df)
+        _plot_candles(ax_dp, daily_df, daily_emas)
+        _plot_volume(ax_dv, daily_df)
+        _plot_candles(ax_lp, local_df, local_emas)
+        _plot_volume(ax_lv, local_df)
+
+        partial_tag = " (last week partial)" if is_partial_week else ""
+        ax_wp.set_title(
+            f"{heading}\nTop: Weekly ({len(weekly_df)} bars{partial_tag}); Middle: Daily ({len(daily_df)} bars); Bottom: Local Daily ({len(local_df)} bars)",
+            fontsize=11,
+        )
+        plt.setp(ax_wp.get_xticklabels(), visible=False)
+        plt.setp(ax_dp.get_xticklabels(), visible=False)
+        plt.setp(ax_lp.get_xticklabels(), visible=False)
+        _set_ticks(ax_wv, list(weekly_df.index), identity_hidden=identity_hidden)
+        _set_ticks(ax_dv, list(daily_df.index), identity_hidden=identity_hidden)
+        _set_ticks(ax_lv, list(local_df.index), identity_hidden=identity_hidden)
+        ax_wv.set_xlabel("Causal Weekly bars (higher-timeframe context)")
+        ax_dv.set_xlabel("Completed Daily bars (context window)")
+        ax_lv.set_xlabel("Completed Daily bars (local detail; no pattern/outcome annotation)")
+    else:
+        fig = plt.figure(figsize=(16, 10), dpi=130, layout="constrained")
+        grid = fig.add_gridspec(4, 1, height_ratios=(3.8, 0.9, 3.8, 0.9), hspace=0.08)
+        ax_dp = fig.add_subplot(grid[0, 0])
+        ax_dv = fig.add_subplot(grid[1, 0], sharex=ax_dp)
+        ax_lp = fig.add_subplot(grid[2, 0])
+        ax_lv = fig.add_subplot(grid[3, 0], sharex=ax_lp)
+
+        _plot_candles(ax_dp, daily_df, daily_emas)
+        _plot_volume(ax_dv, daily_df)
+        _plot_candles(ax_lp, local_df, local_emas)
+        _plot_volume(ax_lv, local_df)
+
+        ax_dp.set_title(
+            f"{heading}\nTop: last {len(daily_df)} completed bars; Bottom: last {len(local_df)} completed bars",
+            fontsize=11,
+        )
+        plt.setp(ax_dp.get_xticklabels(), visible=False)
+        plt.setp(ax_lp.get_xticklabels(), visible=False)
+        _set_ticks(ax_dv, list(daily_df.index), identity_hidden=identity_hidden)
+        _set_ticks(ax_lv, list(local_df.index), identity_hidden=identity_hidden)
+        ax_dv.set_xlabel("Completed Daily bars (context window)")
+        ax_lv.set_xlabel("Completed Daily bars (local detail; no pattern/outcome annotation)")
 
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
