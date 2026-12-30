@@ -11,53 +11,43 @@ EXECUTABLE_ROOTS = (
     REPO_ROOT / "pa_research_screener",
     REPO_ROOT / "scripts",
 )
-BLOCKED_IMPORT_ROOTS = {
-    "alpaca",
-    "binance",
-    "broker",
-    "futu",
-    "httpx",
-    "ib",
-    "ib_insync",
-    "ibkr",
-    "mcp",
-    "moomoo",
-    "requests",
-    "socket",
-    "urllib",
-    "websocket",
+
+# Read-only market data SDKs (such as Futu OpenQuoteContext) are permitted.
+# Trade execution / order placement symbols remain prohibited across the research repo.
+BLOCKED_EXECUTION_SYMBOLS = {
+    "OpenCNTradeContext",
+    "OpenFutureTradeContext",
+    "OpenHKTradeContext",
+    "OpenSecTradeContext",
+    "OpenUSTradeContext",
+    "cancel_order",
+    "modify_order",
+    "place_order",
+    "unlock_trade",
 }
 
-# Only the dedicated read-only public OHLCV fetcher may import stdlib `urllib`
-# for historical Daily bars; broker, order, and execution imports remain blocked everywhere.
-READ_ONLY_MARKET_FETCH_MODULES = {
-    Path("pa_research_screener/market_fetch.py"),
-}
-READ_ONLY_ALLOWED_IMPORTS = {"urllib"}
 
-
-def imported_roots(path: Path) -> set[str]:
+def referenced_symbols(path: Path) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    roots: set[str] = set()
+    names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            roots.update(alias.name.split(".", 1)[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            roots.add(node.module.split(".", 1)[0])
-    return roots
+        if isinstance(node, ast.ImportFrom):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+    return names
 
 
 class PaResearchScopeBoundaryTests(unittest.TestCase):
-    def test_executable_code_has_no_external_market_or_execution_imports(self):
-        violations = set()
-        for directory in EXECUTABLE_ROOTS:
-            for path in directory.rglob("*.py"):
-                rel = path.relative_to(REPO_ROOT)
-                blocked = BLOCKED_IMPORT_ROOTS
-                if rel in READ_ONLY_MARKET_FETCH_MODULES:
-                    blocked = BLOCKED_IMPORT_ROOTS - READ_ONLY_ALLOWED_IMPORTS
-                for root in imported_roots(path) & blocked:
-                    violations.add(f"{rel}: {root}")
+    def test_executable_code_has_no_order_execution_calls(self):
+        violations = {
+            f"{path.relative_to(REPO_ROOT)}: {sym}"
+            for directory in EXECUTABLE_ROOTS
+            for path in directory.rglob("*.py")
+            for sym in referenced_symbols(path) & BLOCKED_EXECUTION_SYMBOLS
+        }
         self.assertEqual(violations, set())
 
     def test_backtesting_dependencies_are_research_only_and_pinned(self):

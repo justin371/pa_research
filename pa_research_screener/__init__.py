@@ -1,5 +1,16 @@
 """Hybrid Al Brooks Price Action pattern recognition, stock screener, and AI replay adapter."""
 
+from pa_research_screener.cache_store import (
+    DEFAULT_CACHE_DB,
+    get_cache_stats,
+    get_latest_bar_dates,
+    import_csv_to_cache,
+    load_cached_metadata,
+    load_universe_from_cache,
+    upsert_earnings_dates,
+    upsert_symbol_bars,
+    upsert_universe_bars,
+)
 from pa_research_screener.data_loader import (
     load_metadata_csv,
     load_ohlcv_universe,
@@ -7,6 +18,13 @@ from pa_research_screener.data_loader import (
     slice_as_of,
 )
 from pa_research_screener.geometry import snap_trade_geometry
+from pa_research_screener.market_context import (
+    BenchmarkRegime,
+    alignment_for_direction,
+    analyze_etf_regime,
+    compute_market_and_sector_regimes,
+    enrich_metadata_with_context,
+)
 from pa_research_screener.models import (
     AiReplayContract,
     PatternHint,
@@ -26,6 +44,16 @@ from pa_research_screener.replay_adapter import (
 )
 from pa_research_screener.reporter import export_selection_bundle
 from pa_research_screener.selector import SelectionConfig, select_candidates
+from pa_research_screener.universe import (
+    ALL_CONTEXT_ETFS,
+    DEFAULT_US_LIQUID_UNIVERSE,
+    EXPANDED_US_LIQUID_UNIVERSE,
+    MARKET_BENCHMARK_ETFS,
+    SECTOR_ETFS,
+    get_symbol_sector,
+    load_universe_symbols,
+    normalize_watchlist_token,
+)
 from pa_research_screener.vision_protocol import (
     VISION_REVIEW_SCHEMA,
     build_vision_packet,
@@ -48,12 +76,19 @@ from pa_research_screener.web_pipeline import (
 )
 
 __all__ = [
+    "ALL_CONTEXT_ETFS",
     "AiReplayContract",
     "AiReplayValidationError",
+    "BenchmarkRegime",
+    "DEFAULT_CACHE_DB",
+    "DEFAULT_US_LIQUID_UNIVERSE",
+    "EXPANDED_US_LIQUID_UNIVERSE",
+    "MARKET_BENCHMARK_ETFS",
     "PatternHint",
     "PrefilterConfig",
     "QuantSnapshot",
     "SCREENER_VERSION",
+    "SECTOR_ETFS",
     "ScreenedCandidate",
     "SelectionConfig",
     "SnappedGeometry",
@@ -64,18 +99,30 @@ __all__ = [
     "WebGeometrySummary",
     "WebScreenedCandidate",
     "WebSelectionConfig",
+    "alignment_for_direction",
+    "analyze_etf_regime",
     "analyze_symbol_as_of",
     "build_ai_replay_summary",
     "build_chart_url",
     "build_vision_packet",
     "build_web_capture_plan",
+    "compute_market_and_sector_regimes",
+    "enrich_metadata_with_context",
     "export_selection_bundle",
     "export_web_selection_bundle",
+    "get_cache_stats",
+    "get_latest_bar_dates",
+    "get_symbol_sector",
+    "import_csv_to_cache",
     "load_ai_replay_contracts",
+    "load_cached_metadata",
     "load_metadata_csv",
     "load_ohlcv_universe",
+    "load_universe_from_cache",
+    "load_universe_symbols",
     "load_vision_reviews",
     "load_web_reviews",
+    "normalize_watchlist_token",
     "replay_ai_contract",
     "replay_ai_contracts",
     "resolve_as_of_date",
@@ -85,6 +132,9 @@ __all__ = [
     "select_web_candidates",
     "slice_as_of",
     "snap_trade_geometry",
+    "upsert_earnings_dates",
+    "upsert_symbol_bars",
+    "upsert_universe_bars",
     "validate_vision_review",
     "validate_web_review",
 ]

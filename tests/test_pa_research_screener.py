@@ -11,16 +11,50 @@ import unittest
 import numpy as np
 import pandas as pd
 
+from pa_research_screener.cache_store import (
+    get_cache_stats,
+    get_latest_bar_dates,
+    import_csv_to_cache,
+    load_cached_metadata,
+    load_universe_from_cache,
+    upsert_earnings_dates,
+    upsert_universe_bars,
+)
 from pa_research_screener.chart_renderer import render_review_chart
 from pa_research_screener.data_loader import (
     compute_earnings_within_3_sessions,
     load_ohlcv_universe,
 )
-from pa_research_screener.market_fetch import (
-    parse_stooq_csv,
-    parse_yahoo_chart_json,
+from pa_research_screener.futu_oauth import (
+    build_authorize_url,
+    compute_pkce_challenge,
 )
-from pa_research_screener.universe import DEFAULT_US_LIQUID_UNIVERSE, load_universe_symbols
+from pa_research_screener.market_context import (
+    alignment_for_direction,
+    compute_market_and_sector_regimes,
+    enrich_metadata_with_context,
+)
+from pa_research_screener.market_fetch import (
+    _build_futu_webapi_headers,
+    normalize_futu_code,
+    parse_futu_kline_df,
+    parse_futu_webapi_kline_json,
+    parse_nasdaq_earnings_json,
+    parse_polygon_aggs_json,
+    parse_stooq_csv,
+    parse_tiingo_json,
+    parse_yahoo_chart_json,
+    strip_market_prefix,
+)
+from pa_research_screener.universe import (
+    ALL_CONTEXT_ETFS,
+    DEFAULT_US_LIQUID_UNIVERSE,
+    EXPANDED_US_LIQUID_UNIVERSE,
+    SYMBOL_SECTOR_MAP,
+    get_symbol_sector,
+    load_universe_symbols,
+    normalize_watchlist_token,
+)
 from pa_research_screener.geometry import snap_trade_geometry
 from pa_research_screener.models import AiReplayContract, VisionReview
 from pa_research_screener.prefilter import PrefilterConfig, analyze_symbol_as_of
@@ -622,6 +656,312 @@ class PaResearchScreenerTests(unittest.TestCase):
         s_df = parse_stooq_csv(stooq_text, "TEST")
         self.assertEqual(len(s_df), 2)
         self.assertAlmostEqual(float(s_df["High"].iloc[-1]), 52.0)
+
+        # Stooq JS verification HTML page raises clear error instead of silent empty parse
+        with self.assertRaisesRegex(ValueError, "browser-verification"):
+            parse_stooq_csv("<!DOCTYPE html><html><body>Enable JavaScript</body></html>", "TEST")
+
+        # Futu code normalization and kline parsing
+        self.assertEqual(normalize_futu_code("aapl"), "US.AAPL")
+        self.assertEqual(normalize_futu_code("HK.00700"), "HK.00700")
+        self.assertEqual(strip_market_prefix("US.COHR"), "COHR")
+        futu_raw = pd.DataFrame(
+            {
+                "code": ["US.COHR", "US.COHR"],
+                "time_key": ["2026-12-23 00:00:00", "2026-12-24 00:00:00"],
+                "open": [255.0, 257.05],
+                "high": [263.0, 262.27],
+                "low": [254.0, 254.06],
+                "close": [261.73, 257.40],
+                "volume": [3100000, 2890000],
+            }
+        )
+        f_df = parse_futu_kline_df(futu_raw, "COHR")
+        self.assertEqual(len(f_df), 2)
+        self.assertAlmostEqual(float(f_df["Close"].iloc[-1]), 257.40)
+
+        # Futu WebAPI REST JSON parsing (with pagination and error handling)
+        webapi_payload = {
+            "code": 0,
+            "msg": "",
+            "data": {
+                "kline_list": [
+                    {
+                        "time_key": 1798070400000,
+                        "date": 20261224,
+                        "time_zone": -5,
+                        "open": 55.67,
+                        "high": 58.08,
+                        "low": 54.90,
+                        "close": 57.05,
+                        "volume": 27060000,
+                    }
+                ],
+                "pagination": {"has_more": True, "next_page_token": "tok_abc"},
+            },
+        }
+        w_df, next_tok = parse_futu_webapi_kline_json(webapi_payload, "CRWV")
+        self.assertEqual(len(w_df), 1)
+        self.assertAlmostEqual(float(w_df["Close"].iloc[-1]), 57.05)
+        self.assertEqual(next_tok, "tok_abc")
+        with self.assertRaisesRegex(ValueError, "code=-12006"):
+            parse_futu_webapi_kline_json({"code": -12006, "msg": "unauthorized"}, "CRWV")
+
+        # Futu WebAPI AppKey + Ed25519 & RSA-SHA256 signing headers (no Bearer prefix)
+        from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+        from cryptography.hazmat.primitives.serialization import (
+            Encoding,
+            NoEncryption,
+            PrivateFormat,
+        )
+
+        ed_key = ed25519.Ed25519PrivateKey.generate()
+        ed_pem = ed_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+        ed_headers = _build_futu_webapi_headers(
+            method="GET",
+            path="/api/v1.0/quote/US.NVDA/history-kline",
+            query_string="ktype=2&num=5",
+            app_key="app_test_123",
+            private_key_pem=ed_pem,
+        )
+        self.assertEqual(ed_headers["X-Api-Key"], "app_test_123")
+        self.assertIn("X-Timestamp", ed_headers)
+        self.assertIn("X-Nonce", ed_headers)
+        self.assertFalse(ed_headers["Authorization"].startswith("Bearer "))
+
+        rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        rsa_pem = rsa_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+        rsa_headers = _build_futu_webapi_headers(
+            method="GET",
+            path="/api/v1.0/quote/US.NVDA/history-kline",
+            query_string="ktype=2&num=5",
+            app_key="app_test_rsa",
+            private_key_pem=rsa_pem,
+        )
+        self.assertEqual(rsa_headers["X-Api-Key"], "app_test_rsa")
+        self.assertGreater(len(rsa_headers["Authorization"]), 100)
+
+        # Futu OAuth 2.1 + PKCE challenge & authorize URL format
+        challenge = compute_pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        self.assertEqual(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+        auth_url = build_authorize_url(
+            client_id="cid-123",
+            code_challenge=challenge,
+            redirect_uri="http://localhost:60355/callback",
+            state="st-xyz",
+        )
+        self.assertIn("/oauth2/authorize/confirm?", auth_url)
+        self.assertIn("code_challenge_method=S256", auth_url)
+
+    def test_p0_expanded_universe_and_tradingview_watchlist_import(self):
+        self.assertGreaterEqual(len(EXPANDED_US_LIQUID_UNIVERSE), 300)
+        self.assertEqual(len(EXPANDED_US_LIQUID_UNIVERSE), len(set(EXPANDED_US_LIQUID_UNIVERSE)))
+        self.assertEqual(get_symbol_sector("NVDA"), ("Semiconductors", "SMH"))
+        self.assertEqual(get_symbol_sector("VRT"), ("Industrials", "XLI"))
+        self.assertEqual(get_symbol_sector("NONEXISTENT_XYZ"), ("unknown", ""))
+
+        self.assertEqual(normalize_watchlist_token("NASDAQ:NVDA"), "NVDA")
+        self.assertEqual(normalize_watchlist_token("NYSE:VRT"), "VRT")
+        self.assertEqual(normalize_watchlist_token("US.AAPL"), "AAPL")
+        self.assertEqual(normalize_watchlist_token("Symbol"), "")
+
+        with TemporaryDirectory() as tmp:
+            wl = Path(tmp) / "tv_watchlist.txt"
+            wl.write_text("NASDAQ:NVDA, NYSE:VRT, AMEX:SPY, NASDAQ:NVDA\n# comment\nUS.COHR\n", encoding="utf-8")
+            syms = load_universe_symbols(universe_file=wl, include_benchmarks=True)
+            self.assertEqual(syms[:4], ["NVDA", "VRT", "SPY", "COHR"])
+            for etf in ALL_CONTEXT_ETFS:
+                self.assertIn(etf, syms)
+
+    def test_p0_sqlite_cache_zero_lookahead_and_earnings_gate(self):
+        closes = [100.0 + i * 0.4 for i in range(120)]
+        bars = _make_bars(closes, start="2025-01-02")
+        cutoff = pd.Timestamp(bars.index[79]).strftime("%Y-%m-%d")
+
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cache.sqlite"
+            written1 = upsert_universe_bars(db, {"NVDA": bars.iloc[:80]}, default_source="seed")
+            self.assertEqual(written1["symbols_written"], 1)
+            self.assertEqual(written1["rows_upserted"], 80)
+
+            # Incremental overlap upsert deduplicates cleanly without duplicating rows.
+            written2 = upsert_universe_bars(db, {"NVDA": bars.iloc[75:]}, default_source="delta")
+            self.assertEqual(written2["rows_upserted"], 45)
+            stats = get_cache_stats(db)
+            self.assertEqual(stats["symbol_count"], 1)
+            self.assertEqual(stats["bar_count"], 120)
+            latest = get_latest_bar_dates(db, ["NVDA"])
+            self.assertEqual(latest["NVDA"], pd.Timestamp(bars.index[-1]).strftime("%Y-%m-%d"))
+
+            # Strict zero-lookahead query <= cutoff excludes bars 80..119.
+            loaded = load_universe_from_cache(db, symbols=["NVDA"], as_of_date=cutoff)
+            self.assertEqual(len(loaded["NVDA"]), 80)
+            self.assertEqual(pd.Timestamp(loaded["NVDA"].index[-1]).strftime("%Y-%m-%d"), cutoff)
+
+            # Earnings metadata upsert + 3-session gate evaluation.
+            next_day = (pd.Timestamp(cutoff) + pd.Timedelta(days=2)).strftime("%Y-%m-%d")
+            far_day = (pd.Timestamp(cutoff) + pd.Timedelta(days=20)).strftime("%Y-%m-%d")
+            count = upsert_earnings_dates(
+                db,
+                {"NVDA": next_day, "VRT": far_day},
+                sector_map=SYMBOL_SECTOR_MAP,
+            )
+            self.assertEqual(count, 2)
+            meta = load_cached_metadata(db, as_of_date=cutoff)
+            self.assertEqual(meta["NVDA"].earnings_within_3_sessions, "yes")
+            self.assertEqual(meta["NVDA"].sector, "Semiconductors")
+            self.assertEqual(meta["VRT"].earnings_within_3_sessions, "no")
+
+    def test_p0_causal_market_and_sector_context_zero_lookahead(self):
+        bull_closes = [100.0 + i * 0.6 for i in range(90)]
+        bear_closes = [160.0 - i * 0.5 for i in range(90)]
+        spy_bars = _make_bars(bull_closes, start="2025-01-02")
+        qqq_bars = _make_bars(bull_closes, start="2025-01-02")
+        iwm_bars = _make_bars(bull_closes, start="2025-01-02")
+        smh_bars = _make_bars(bull_closes, start="2025-01-02")
+        xle_bars = _make_bars(bear_closes, start="2025-01-02")
+
+        cutoff = pd.Timestamp(spy_bars.index[69]).strftime("%Y-%m-%d")
+        univ_a = {"SPY": spy_bars, "QQQ": qqq_bars, "IWM": iwm_bars, "SMH": smh_bars, "XLE": xle_bars}
+        ctx_a = compute_market_and_sector_regimes(univ_a, cutoff)
+        self.assertEqual(ctx_a["overall_market_bias"], "bullish")
+        self.assertEqual(ctx_a["permission"], "long_preferred")
+        self.assertEqual(ctx_a["sectors"]["SMH"]["directional_bias"], "bullish")
+        self.assertEqual(ctx_a["sectors"]["XLE"]["directional_bias"], "bearish")
+        self.assertEqual(alignment_for_direction("bullish", "long"), "aligned")
+        self.assertEqual(alignment_for_direction("bullish", "short"), "counter")
+
+        # Mutate bars strictly AFTER cutoff to crash -80%; causal regimes must stay bit-identical.
+        spy_mut = spy_bars.copy()
+        smh_mut = smh_bars.copy()
+        for df in (spy_mut, smh_mut):
+            df.iloc[70:, df.columns.get_indexer(["Open", "High", "Low", "Close"])] *= 0.2
+        ctx_b = compute_market_and_sector_regimes(
+            {"SPY": spy_mut, "QQQ": qqq_bars, "IWM": iwm_bars, "SMH": smh_mut, "XLE": xle_bars},
+            cutoff,
+        )
+        self.assertEqual(ctx_a["benchmarks"], ctx_b["benchmarks"])
+        self.assertEqual(ctx_a["sectors"], ctx_b["sectors"])
+
+        enriched = enrich_metadata_with_context(["NVDA", "XOM"], {}, ctx_a)
+        self.assertEqual(enriched["NVDA"].sector, "Semiconductors")
+        self.assertEqual(enriched["NVDA"].sector_state, "bullish")
+        self.assertEqual(enriched["NVDA"].market_state, "bullish")
+        self.assertEqual(enriched["XOM"].sector, "Energy")
+        self.assertEqual(enriched["XOM"].sector_state, "bearish")
+
+    def test_p0_tiingo_polygon_and_nasdaq_earnings_parsers(self):
+        tiingo_payload = [
+            {
+                "date": "2026-12-24T00:00:00+00:00",
+                "open": 100.0,
+                "high": 104.0,
+                "low": 99.0,
+                "close": 103.5,
+                "volume": 5000000,
+                "adjOpen": 50.0,
+                "adjHigh": 52.0,
+                "adjLow": 49.5,
+                "adjClose": 51.75,
+                "adjVolume": 10000000,
+            }
+        ]
+        t_df = parse_tiingo_json(tiingo_payload, "NVDA")
+        self.assertEqual(len(t_df), 1)
+        self.assertAlmostEqual(float(t_df["Close"].iloc[-1]), 51.75)
+        self.assertAlmostEqual(float(t_df["Volume"].iloc[-1]), 10_000_000.0)
+
+        polygon_payload = {
+            "status": "OK",
+            "results": [
+                {"t": 1735776000000, "o": 200.0, "h": 205.0, "l": 198.0, "c": 204.2, "v": 3200000},
+                {"t": 1735862400000, "o": 204.0, "h": 208.0, "l": 202.5, "c": 207.5, "v": 4100000},
+            ],
+        }
+        p_df = parse_polygon_aggs_json(polygon_payload, "AAPL")
+        self.assertEqual(len(p_df), 2)
+        self.assertAlmostEqual(float(p_df["Close"].iloc[-1]), 207.5)
+
+        nasdaq_payload = {
+            "data": {
+                "rows": [
+                    {"symbol": "nvda", "name": "NVIDIA Corp"},
+                    {"symbol": "VRT", "name": "Vertiv Holdings"},
+                    {"symbol": "", "name": "Blank"},
+                ]
+            }
+        }
+        earn = parse_nasdaq_earnings_json(nasdaq_payload, "2026-12-31")
+        self.assertEqual(earn, {"NVDA": "2026-12-31", "VRT": "2026-12-31"})
+
+    def test_p0_cli_cache_sync_market_context_and_cache_scan_offline(self):
+        bull_closes = [100.0 + i * 0.55 for i in range(95)]
+        # Build a clean pullback on NVDA for the final 5 bars to trigger Stage 1 hints
+        nvda_closes = [100.0 + i * 0.7 for i in range(88)] + [159.0, 157.5, 156.2, 157.0, 158.8, 157.8, 160.2]
+        spy_df = _make_bars(bull_closes, start="2025-01-02", volume=50_000_000.0)
+        qqq_df = _make_bars(bull_closes, start="2025-01-02", volume=40_000_000.0)
+        smh_df = _make_bars(bull_closes, start="2025-01-02", volume=10_000_000.0)
+        nvda_df = _make_bars(nvda_closes, start="2025-01-02", volume=15_000_000.0)
+        cutoff = pd.Timestamp(nvda_df.index[-1]).strftime("%Y-%m-%d")
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            seed_csv = tmp_path / "seed_prices.csv"
+            frames = []
+            for sym, df in [("SPY", spy_df), ("QQQ", qqq_df), ("SMH", smh_df), ("NVDA", nvda_df)]:
+                copy = df.copy()
+                copy.insert(0, "Date", pd.to_datetime(copy.index).strftime("%Y-%m-%d"))
+                copy["Symbol"] = sym
+                frames.append(copy[["Symbol", "Date", "Open", "High", "Low", "Close", "Volume"]])
+            pd.concat(frames, ignore_index=True).to_csv(seed_csv, index=False)
+
+            db_path = tmp_path / "test_cache.sqlite"
+            rc_sync = pa_screener.main(
+                ["cache-sync", "--cache-db", str(db_path), "--import-csv", str(seed_csv)]
+            )
+            self.assertEqual(rc_sync, 0)
+
+            ctx_out = tmp_path / "ctx_only.json"
+            rc_ctx = pa_screener.main(
+                [
+                    "market-context",
+                    "--cache-db",
+                    str(db_path),
+                    "--as-of-date",
+                    cutoff,
+                    "--output",
+                    str(ctx_out),
+                ]
+            )
+            self.assertEqual(rc_ctx, 0)
+            ctx_data = json.loads(ctx_out.read_text(encoding="utf-8"))
+            self.assertEqual(ctx_data["overall_market_bias"], "bullish")
+            self.assertIn("SMH", ctx_data["sectors"])
+
+            scan_dir = tmp_path / "scan_out"
+            rc_scan = pa_screener.main(
+                [
+                    "cache-scan",
+                    "--cache-db",
+                    str(db_path),
+                    "--as-of-date",
+                    cutoff,
+                    "--output-dir",
+                    str(scan_dir),
+                    "--include-no-hint",
+                    "--no-charts",
+                ]
+            )
+            self.assertEqual(rc_scan, 0)
+            self.assertTrue((scan_dir / "market_context.json").is_file())
+            plan = json.loads((scan_dir / "web_capture_plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan["market_context"]["overall_market_bias"], "bullish")
+            # Non-ETF equity NVDA should be scanned, while benchmark ETFs SPY/QQQ/SMH are used as context only.
+            target_syms = [t["symbol"] for t in plan["targets"]]
+            self.assertEqual(target_syms, ["NVDA"])
+            self.assertEqual(plan["targets"][0]["sector"], "Semiconductors")
+            self.assertEqual(plan["targets"][0]["sector_state"], "bullish")
+            self.assertEqual(plan["targets"][0]["market_state"], "bullish")
 
 
 if __name__ == "__main__":

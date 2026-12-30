@@ -33,15 +33,20 @@ visual inspection and programmatic hard-gate selection (`scripts/pa_screener.py`
    (e.g., `<ArtifactDir>/scratch/pa_screen_<YYYY-MM-DD>/`) so no temporary files pollute the repo.
 
 ### Step 2: Stage 1 — High-Recall Candidate Shortlist (10–15 Symbols)
-Try the automated read-only pre-scan first:
+Prefer the **incremental local SQLite cache** workflow (`cache-sync` -> `cache-scan`) so scanning
+the expanded 350+ liquid US universe + causal `SPY`/`QQQ`/`IWM` & 12 Sector ETF regimes takes <2s:
 ```powershell
-python scripts/pa_screener.py fetch-scan --as-of-date <YYYY-MM-DD> --output-dir <run_dir> --max-candidates 12
+python scripts/pa_screener.py cache-sync --source auto --preset expanded --as-of-date <YYYY-MM-DD> --fetch-earnings
+python scripts/pa_screener.py cache-scan --as-of-date <YYYY-MM-DD> --output-dir <run_dir> --max-candidates 12
 ```
-- **If `fetch-scan` succeeds (exit 0)**: read `<run_dir>/web_capture_plan.json` to get the exact
-  shortlisted tickers, TradingView URLs, and Stage 1 coarse Brooks hints (`ABC_CONT`, `BOP`,
-  `H3_L3`, `RANGE_EDGE`, `FAILED_BREAKOUT`).
-- **If `fetch-scan` reports `network_unreachable_fallback_ready` (exit 2)** (for example in a
-  network-sandboxed terminal): immediately switch to the **TradingView Browser Screener Fallback**:
+(`--source auto` tries **Futu WebAPI** -> **Tiingo** `TIINGO_API_KEY` -> **Polygon** `POLYGON_API_KEY`
+-> local **Futu OpenD** `127.0.0.1:11111` -> public endpoints; or seed offline via `--import-csv`.)
+- **If `cache-scan` (or one-shot `fetch-scan`) succeeds (exit 0)**: read `<run_dir>/market_context.json`
+  for the causal market/sector regime and `<run_dir>/web_capture_plan.json` for the shortlisted
+  tickers, TradingView URLs, sector tags, earnings flags, and Stage 1 coarse Brooks hints
+  (`ABC_CONT`, `BOP`, `H3_L3`, `RANGE_EDGE`, `FAILED_BREAKOUT`).
+- **If online sync is unavailable (no cached DB and network/provider unreachable)**: immediately
+  switch to the **TradingView Browser Screener Fallback**:
   1. Invoke the built-in `browser` subagent to open `https://www.tradingview.com/screener/`.
   2. Filter for **US stocks**, **Market Cap `$3B–$100B`** (or liquid mid/large caps),
      **Volume * Price `>= $50M`** (high liquidity).

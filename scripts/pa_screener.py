@@ -12,6 +12,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from datetime import date, timedelta
 import json
 from pathlib import Path
 import sys
@@ -56,10 +57,35 @@ from pa_research_screener.web_pipeline import (  # noqa: E402
 )
 from pa_research_screener.market_fetch import (  # noqa: E402
     MarketFetchNetworkError,
+    fetch_nasdaq_earnings_calendar,
     fetch_universe_daily_ohlcv,
     save_fetched_universe_csv,
 )
-from pa_research_screener.universe import load_universe_symbols  # noqa: E402
+from pa_research_screener.cache_store import (  # noqa: E402
+    DEFAULT_CACHE_DB,
+    get_cache_stats,
+    get_latest_bar_dates,
+    import_csv_to_cache,
+    load_cached_metadata,
+    load_universe_from_cache,
+    upsert_earnings_dates,
+    upsert_universe_bars,
+)
+from pa_research_screener.market_context import (  # noqa: E402
+    compute_market_and_sector_regimes,
+    enrich_metadata_with_context,
+)
+from pa_research_screener.futu_oauth import (  # noqa: E402
+    DEFAULT_FUTU_WEBAPI_URL,
+    DEFAULT_OAUTH_TOKEN_FILE,
+    DEFAULT_REDIRECT_PORT,
+    run_interactive_oauth_login,
+)
+from pa_research_screener.universe import (  # noqa: E402
+    ALL_CONTEXT_ETFS,
+    SYMBOL_SECTOR_MAP,
+    load_universe_symbols,
+)
 
 
 def _parse_csv_list(raw: str | None) -> list[str] | None:
@@ -367,6 +393,7 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
     symbols = load_universe_symbols(
         symbols=_parse_csv_list(args.symbols),
         universe_file=args.universe_file,
+        preset=args.preset,
     )
     patterns = _parse_csv_list(args.patterns)
     out_dir = Path(args.output_dir).resolve()
@@ -379,13 +406,19 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
             lookback_range=args.lookback_range,
             max_workers=args.workers,
             timeout_sec=args.timeout_sec,
+            futu_host=args.futu_host,
+            futu_port=args.futu_port,
+            futu_private_key_path=args.futu_private_key,
+            futu_webapi_url=args.futu_webapi_url,
+            end_date=args.as_of_date,
+            default_market=args.market_prefix,
         )
     except MarketFetchNetworkError as exc:
         fallback_plan = build_web_capture_plan(
             symbols=symbols[: args.max_candidates],
             site=args.site,
             as_of_date=args.as_of_date or "",
-            screener_criteria="Fallback to TradingView Screener (terminal outbound network unreachable)",
+            screener_criteria="Fallback to TradingView Screener (market data source unreachable)",
         )
         plan_path = out_dir / "web_capture_plan.json"
         plan_path.write_text(json.dumps(fallback_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -404,7 +437,9 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
         raise SystemExit(2)
 
     if not fetched.universe:
-        raise SystemExit("fetch-scan retrieved zero valid symbols")
+        sample_errors = list(fetched.failed.items())[:5]
+        detail = "; ".join(f"{sym}: {err}" for sym, err in sample_errors)
+        raise SystemExit(f"fetch-scan retrieved zero valid symbols ({detail})")
 
     as_of_ts = resolve_as_of_date(fetched.universe, args.as_of_date)
     as_of_str = as_of_ts.strftime("%Y-%m-%d")
@@ -503,6 +538,286 @@ def _run_fetch_scan(args: argparse.Namespace) -> dict:
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
+
+
+def _run_futu_login(args: argparse.Namespace) -> dict:
+    result = run_interactive_oauth_login(
+        port=args.port,
+        base_url=args.base_url,
+        token_path=Path(args.token_file).expanduser(),
+        open_browser=not args.no_browser,
+        timeout_sec=args.timeout_sec,
+    )
+    print(json.dumps({"stage": "futu_login", **result}, ensure_ascii=False, indent=2))
+    return result
+
+
+def _run_cache_sync(args: argparse.Namespace) -> dict:
+    """Sync local SQLite OHLCV cache incrementally from CSV or read-only online providers."""
+    db_path = Path(args.cache_db).expanduser()
+    sync_summary: dict = {"stage": "cache_sync", "cache_db": str(db_path.resolve())}
+
+    if args.import_csv:
+        imported = import_csv_to_cache(
+            db_path,
+            args.import_csv,
+            symbols=_parse_csv_list(args.symbols),
+            source_label=f"csv:{Path(args.import_csv).name}",
+        )
+        sync_summary["mode"] = "import_csv"
+        sync_summary.update(imported)
+    else:
+        symbols = load_universe_symbols(
+            symbols=_parse_csv_list(args.symbols),
+            universe_file=args.universe_file,
+            preset=args.preset,
+            include_benchmarks=not args.no_benchmarks,
+        )
+        latest_dates = {} if args.full_refresh else get_latest_bar_dates(db_path, symbols)
+        fresh_syms = [s for s in symbols if s not in latest_dates]
+        inc_syms = [s for s in symbols if s in latest_dates]
+
+        total_fetched = 0
+        total_failed: dict[str, str] = {}
+        rows_upserted = 0
+
+        if fresh_syms:
+            res = fetch_universe_daily_ohlcv(
+                fresh_syms,
+                source=args.source,
+                lookback_days=args.lookback_days,
+                max_workers=args.workers,
+                timeout_sec=args.timeout_sec,
+                futu_host=args.futu_host,
+                futu_port=args.futu_port,
+                futu_private_key_path=args.futu_private_key,
+                futu_webapi_url=args.futu_webapi_url,
+                end_date=args.as_of_date,
+                default_market=args.market_prefix,
+            )
+            written = upsert_universe_bars(db_path, res.universe, source_by_symbol=res.source_used)
+            total_fetched += len(res.succeeded)
+            total_failed.update(res.failed)
+            rows_upserted += written["rows_upserted"]
+
+        if inc_syms:
+            earliest_latest = min(latest_dates[s] for s in inc_syms)
+            delta_start = (date.fromisoformat(earliest_latest) - timedelta(days=5)).isoformat()
+            res_inc = fetch_universe_daily_ohlcv(
+                inc_syms,
+                source=args.source,
+                start_date=delta_start,
+                end_date=args.as_of_date,
+                lookback_days=args.lookback_days,
+                max_workers=args.workers,
+                timeout_sec=args.timeout_sec,
+                futu_host=args.futu_host,
+                futu_port=args.futu_port,
+                futu_private_key_path=args.futu_private_key,
+                futu_webapi_url=args.futu_webapi_url,
+                default_market=args.market_prefix,
+            )
+            written_inc = upsert_universe_bars(
+                db_path, res_inc.universe, source_by_symbol=res_inc.source_used
+            )
+            total_fetched += len(res_inc.succeeded)
+            total_failed.update(res_inc.failed)
+            rows_upserted += written_inc["rows_upserted"]
+
+        sync_summary.update(
+            {
+                "mode": "online_incremental" if not args.full_refresh else "online_full",
+                "requested_symbols": len(symbols),
+                "fresh_symbols": len(fresh_syms),
+                "incremental_symbols": len(inc_syms),
+                "fetched_symbols": total_fetched,
+                "failed_symbols": len(total_failed),
+                "rows_upserted": rows_upserted,
+            }
+        )
+
+    if args.fetch_earnings:
+        earnings_map = fetch_nasdaq_earnings_calendar(
+            start_date=args.as_of_date,
+            days=args.earnings_days,
+            timeout_sec=args.timeout_sec,
+        )
+        sync_summary["earnings_updated"] = upsert_earnings_dates(
+            db_path, earnings_map, sector_map=SYMBOL_SECTOR_MAP
+        )
+
+    sync_summary["cache_stats"] = get_cache_stats(db_path)
+    print(json.dumps(sync_summary, ensure_ascii=False, indent=2))
+    return sync_summary
+
+
+def _run_cache_scan(args: argparse.Namespace) -> dict:
+    """Fast local SQLite Stage 1 scan with causal SPY/QQQ/IWM + sector ETF context."""
+    db_path = Path(args.cache_db).expanduser()
+    explicit_symbols = _parse_csv_list(args.symbols)
+    if explicit_symbols or args.universe_file:
+        target_symbols = load_universe_symbols(
+            symbols=explicit_symbols,
+            universe_file=args.universe_file,
+            include_benchmarks=False,
+        )
+        load_syms = sorted(set(target_symbols) | set(ALL_CONTEXT_ETFS))
+    elif args.preset != "all":
+        target_symbols = load_universe_symbols(preset=args.preset, include_benchmarks=False)
+        load_syms = sorted(set(target_symbols) | set(ALL_CONTEXT_ETFS))
+    else:
+        target_symbols = None
+        load_syms = None
+
+    loaded = load_universe_from_cache(db_path, symbols=load_syms, as_of_date=args.as_of_date)
+    if not loaded:
+        raise SystemExit(f"No cached bars found in {db_path} <= {args.as_of_date or 'latest'}")
+
+    as_of_ts = resolve_as_of_date(loaded, args.as_of_date)
+    as_of_str = as_of_ts.strftime("%Y-%m-%d")
+
+    context_full = compute_market_and_sector_regimes(loaded, as_of_ts)
+    context_public = {k: v for k, v in context_full.items() if not k.startswith("_")}
+
+    etf_set = set(ALL_CONTEXT_ETFS)
+    if target_symbols is not None:
+        scan_universe = {s: loaded[s] for s in target_symbols if s in loaded}
+    else:
+        non_etf = {s: df for s, df in loaded.items() if s not in etf_set}
+        scan_universe = non_etf if non_etf else loaded
+
+    cached_meta = load_cached_metadata(db_path, as_of_date=as_of_ts)
+    csv_meta = load_metadata_csv(args.metadata, as_of_date=as_of_ts)
+    merged_meta = {**cached_meta, **csv_meta}
+    enriched_meta = enrich_metadata_with_context(list(scan_universe.keys()), merged_meta, context_full)
+
+    patterns = _parse_csv_list(args.patterns)
+    cfg = PrefilterConfig(
+        min_bars=args.min_bars,
+        require_two_year_context=args.strict_2y,
+        min_avg_20d_dollar_volume_usd=args.min_dollar_volume,
+        exclude_earnings_3_sessions=not args.allow_earnings,
+        require_pattern_hint=not args.include_no_hint,
+        max_candidates=args.max_candidates,
+        enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+    )
+    passed, all_snaps = run_prefilter(
+        scan_universe,
+        as_of_ts,
+        repo_root=REPO_ROOT,
+        metadata_by_symbol=enriched_meta,
+        config=cfg,
+    )
+
+    out_dir = Path(args.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ctx_path = out_dir / "market_context.json"
+    ctx_path.write_text(json.dumps(context_public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    charts_dir = out_dir / "review_charts"
+    packet_items: list[tuple[QuantSnapshot, str, str]] = []
+    for snap in passed:
+        if not args.no_charts:
+            chart_path = charts_dir / f"{snap.symbol}_{snap.as_of_date}.png"
+            sha = render_review_chart(
+                snap.symbol,
+                scan_universe[snap.symbol],
+                as_of_ts,
+                chart_path,
+                daily_window=args.daily_window,
+                local_window=args.local_window,
+            )
+            rel_chart = str(chart_path.relative_to(out_dir)).replace("\\", "/")
+        else:
+            rel_chart, sha = "", ""
+        packet_items.append((snap, rel_chart, sha))
+
+    packet = build_vision_packet(
+        as_of_date=as_of_str,
+        price_source=str(db_path.resolve()),
+        items=packet_items,
+        config_summary={
+            "cache_db": str(db_path.resolve()),
+            "scanned_symbols": len(scan_universe),
+            "analyzed_symbols": len(all_snaps),
+            "passed_shortlist": len(passed),
+            "overall_market_bias": context_public["overall_market_bias"],
+            "market_permission": context_public["permission"],
+            "min_avg_20d_dollar_volume_usd": cfg.min_avg_20d_dollar_volume_usd,
+        },
+    )
+    packet_path = out_dir / "vision_packet.json"
+    packet_path.write_text(json.dumps(packet, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    shortlist_symbols = [snap.symbol for snap in passed]
+    web_plan = build_web_capture_plan(
+        symbols=shortlist_symbols,
+        site=args.site,
+        as_of_date=as_of_str,
+        screener_criteria=(
+            f"SQLite cache Stage 1 shortlist ({len(shortlist_symbols)} of {len(scan_universe)} scanned; "
+            f"market={context_public['overall_market_bias']}/{context_public['permission']})"
+        ),
+    )
+    snap_map = {snap.symbol: snap for snap in passed}
+    for target in web_plan["targets"]:
+        snap = snap_map.get(target["symbol"])
+        if snap is not None:
+            target["sector"] = snap.metadata.sector
+            target["sector_state"] = snap.metadata.sector_state
+            target["market_state"] = snap.metadata.market_state
+            target["earnings_within_3_sessions"] = snap.metadata.earnings_within_3_sessions
+            target["stage1_hints"] = [
+                {
+                    "pattern": h.pattern,
+                    "internal_label": h.internal_label,
+                    "direction": h.direction,
+                    "score": h.score,
+                    "rationale": h.rationale,
+                }
+                for h in snap.pattern_hints[:3]
+            ]
+    web_plan["market_context"] = context_public
+    plan_path = out_dir / "web_capture_plan.json"
+    plan_path.write_text(json.dumps(web_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    summary = {
+        "stage": "cache_scan",
+        "as_of_date": as_of_str,
+        "overall_market_bias": context_public["overall_market_bias"],
+        "market_permission": context_public["permission"],
+        "scanned_symbols": len(scan_universe),
+        "shortlisted_for_tradingview": len(passed),
+        "shortlist_symbols": shortlist_symbols,
+        "market_context_json": str(ctx_path),
+        "web_capture_plan": str(plan_path),
+        "vision_packet": str(packet_path),
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
+
+
+def _run_market_context(args: argparse.Namespace) -> dict:
+    """Compute causal SPY/QQQ/IWM and Sector ETF background regimes <= as_of_date."""
+    if args.prices:
+        universe = load_ohlcv_universe(args.prices, symbols=list(ALL_CONTEXT_ETFS))
+    else:
+        universe = load_universe_from_cache(
+            Path(args.cache_db).expanduser(),
+            symbols=list(ALL_CONTEXT_ETFS),
+            as_of_date=args.as_of_date,
+        )
+    if not universe:
+        raise SystemExit("No benchmark/sector ETF bars found for market-context analysis.")
+    as_of_ts = resolve_as_of_date(universe, args.as_of_date)
+    context_full = compute_market_and_sector_regimes(universe, as_of_ts)
+    context_public = {k: v for k, v in context_full.items() if not k.startswith("_")}
+    if args.output:
+        out_path = Path(args.output).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(context_public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"stage": "market_context", **context_public}, ensure_ascii=False, indent=2))
+    return context_public
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -629,10 +944,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("--output-dir", required=True)
     p_fs.add_argument("--as-of-date", default=None, help="Completed Daily bar cutoff YYYY-MM-DD")
     p_fs.add_argument("--symbols", default=None, help="Optional comma-separated tickers (defaults to US liquid universe)")
-    p_fs.add_argument("--universe-file", default=None, help="Optional text/CSV ticker list")
+    p_fs.add_argument("--universe-file", default=None, help="Optional text/CSV or TradingView watchlist file")
+    p_fs.add_argument("--preset", choices=["core160", "expanded"], default="core160")
     p_fs.add_argument("--metadata", default=None, help="Optional earnings/market-cap metadata CSV")
     p_fs.add_argument("--patterns", default=None, help="Comma-separated enabled pattern codes")
-    p_fs.add_argument("--source", choices=["auto", "yahoo", "stooq"], default="auto")
+    p_fs.add_argument(
+        "--source",
+        choices=["auto", "futu_webapi", "tiingo", "polygon", "futu", "yahoo", "stooq"],
+        default="auto",
+    )
+    p_fs.add_argument("--futu-webapi-url", default=None, help="Futu WebAPI base URL (default https://webapi.futunn.com)")
+    p_fs.add_argument("--futu-private-key", default=None, help="Path to Futu RSA/Ed25519 PEM private key (or env FUTU_PRIVATE_KEY_PATH)")
+    p_fs.add_argument("--futu-host", default=None, help="Futu OpenD host (default env FUTU_OPEND_HOST or 127.0.0.1)")
+    p_fs.add_argument("--futu-port", type=int, default=None, help="Futu OpenD port (default env FUTU_OPEND_PORT or 11111)")
+    p_fs.add_argument("--market-prefix", default="US", help="Default market prefix for Futu codes (e.g. US, HK)")
     p_fs.add_argument("--site", choices=["tradingview", "finviz", "stockcharts", "yahoo"], default="tradingview")
     p_fs.add_argument("--lookback-range", default="3y")
     p_fs.add_argument("--workers", type=int, default=8)
@@ -646,6 +971,80 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("--daily-window", type=int, default=504)
     p_fs.add_argument("--local-window", type=int, default=120)
     p_fs.add_argument("--no-charts", action="store_true")
+
+    # --- futu-login (OAuth 2.1 + PKCE interactive login with auto-refresh store) ---
+    p_fl = sub.add_parser(
+        "futu-login",
+        help="Run Futu OpenAPI OAuth 2.1 + PKCE browser login and save auto-refreshing token locally",
+    )
+    p_fl.add_argument("--port", type=int, default=DEFAULT_REDIRECT_PORT)
+    p_fl.add_argument("--base-url", default=DEFAULT_FUTU_WEBAPI_URL)
+    p_fl.add_argument("--token-file", default=str(DEFAULT_OAUTH_TOKEN_FILE))
+    p_fl.add_argument("--no-browser", action="store_true", help="Print authorize URL without auto-opening browser")
+    p_fl.add_argument("--timeout-sec", type=int, default=300)
+
+    # --- cache-sync (incremental local SQLite OHLCV & earnings sync) ---
+    p_cs = sub.add_parser(
+        "cache-sync",
+        help="Incrementally sync Daily OHLCV (and optional Nasdaq earnings calendar) into local SQLite cache",
+    )
+    p_cs.add_argument("--cache-db", default=str(DEFAULT_CACHE_DB), help="Path to local SQLite cache file")
+    p_cs.add_argument("--import-csv", default=None, help="Seed/update cache offline from a local CSV/Parquet/dir")
+    p_cs.add_argument("--symbols", default=None, help="Optional comma-separated tickers")
+    p_cs.add_argument("--universe-file", default=None, help="Optional text/CSV or TradingView watchlist export")
+    p_cs.add_argument("--preset", choices=["core160", "expanded", "benchmarks"], default="expanded")
+    p_cs.add_argument("--no-benchmarks", action="store_true", help="Do not auto-include SPY/QQQ/IWM + sector ETFs")
+    p_cs.add_argument(
+        "--source",
+        choices=["auto", "futu_webapi", "tiingo", "polygon", "futu", "yahoo", "stooq"],
+        default="auto",
+    )
+    p_cs.add_argument("--as-of-date", default=None, help="Upper date cutoff YYYY-MM-DD")
+    p_cs.add_argument("--lookback-days", type=int, default=900)
+    p_cs.add_argument("--full-refresh", action="store_true", help="Refetch full lookback instead of incremental delta")
+    p_cs.add_argument("--fetch-earnings", action="store_true", help="Also sync upcoming Nasdaq public earnings dates")
+    p_cs.add_argument("--earnings-days", type=int, default=7)
+    p_cs.add_argument("--futu-webapi-url", default=None)
+    p_cs.add_argument("--futu-private-key", default=None)
+    p_cs.add_argument("--futu-host", default=None)
+    p_cs.add_argument("--futu-port", type=int, default=None)
+    p_cs.add_argument("--market-prefix", default="US")
+    p_cs.add_argument("--workers", type=int, default=6)
+    p_cs.add_argument("--timeout-sec", type=float, default=15.0)
+
+    # --- cache-scan (fast local SQLite Stage 1 scan with SPY/QQQ/IWM + sector context) ---
+    p_ck = sub.add_parser(
+        "cache-scan",
+        help="Run fast Stage 1 Brooks pre-scan from local SQLite cache with SPY/QQQ/IWM & sector ETF context",
+    )
+    p_ck.add_argument("--output-dir", required=True)
+    p_ck.add_argument("--cache-db", default=str(DEFAULT_CACHE_DB))
+    p_ck.add_argument("--as-of-date", default=None, help="Strict causal cutoff YYYY-MM-DD")
+    p_ck.add_argument("--symbols", default=None)
+    p_ck.add_argument("--universe-file", default=None)
+    p_ck.add_argument("--preset", choices=["all", "core160", "expanded"], default="all")
+    p_ck.add_argument("--metadata", default=None, help="Optional metadata CSV merged on top of cached metadata")
+    p_ck.add_argument("--patterns", default=None)
+    p_ck.add_argument("--site", choices=["tradingview", "finviz", "stockcharts", "yahoo"], default="tradingview")
+    p_ck.add_argument("--min-bars", type=int, default=60)
+    p_ck.add_argument("--min-dollar-volume", type=float, default=50_000_000.0)
+    p_ck.add_argument("--strict-2y", action="store_true")
+    p_ck.add_argument("--allow-earnings", action="store_true")
+    p_ck.add_argument("--include-no-hint", action="store_true")
+    p_ck.add_argument("--max-candidates", type=int, default=15)
+    p_ck.add_argument("--daily-window", type=int, default=504)
+    p_ck.add_argument("--local-window", type=int, default=120)
+    p_ck.add_argument("--no-charts", action="store_true")
+
+    # --- market-context (causal SPY/QQQ/IWM + Sector ETF background) ---
+    p_mc = sub.add_parser(
+        "market-context",
+        help="Inspect causal SPY/QQQ/IWM and Sector ETF regimes <= as_of_date",
+    )
+    p_mc.add_argument("--cache-db", default=str(DEFAULT_CACHE_DB))
+    p_mc.add_argument("--prices", default=None, help="Optional local OHLCV CSV/Parquet/dir instead of cache DB")
+    p_mc.add_argument("--as-of-date", default=None)
+    p_mc.add_argument("--output", default=None, help="Optional output JSON path")
 
     return parser
 
@@ -673,6 +1072,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "fetch-scan":
         _run_fetch_scan(args)
+        return 0
+    if args.command == "futu-login":
+        _run_futu_login(args)
+        return 0
+    if args.command == "cache-sync":
+        _run_cache_sync(args)
+        return 0
+    if args.command == "cache-scan":
+        _run_cache_scan(args)
+        return 0
+    if args.command == "market-context":
+        _run_market_context(args)
         return 0
     if args.command == "run":
         packet_path = _run_prepare(args)
