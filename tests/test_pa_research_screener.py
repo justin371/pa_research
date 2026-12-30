@@ -11,6 +11,10 @@ import unittest
 import numpy as np
 import pandas as pd
 
+from pa_research_screener.benchmark import (
+    BenchmarkConfig,
+    run_rolling_blind_benchmark,
+)
 from pa_research_screener.cache_store import (
     get_cache_stats,
     get_latest_bar_dates,
@@ -1156,6 +1160,74 @@ class PaResearchScreenerTests(unittest.TestCase):
         self.assertIsNotNone(vcp_snap.weekly_context)
         self.assertEqual(vcp_snap.weekly_context["weekly_bias"], "bullish")
         self.assertEqual(vcp_snap.mtf_alignment, "aligned")
+
+    def test_p2_rolling_blind_benchmark_zero_lookahead_and_cli(self):
+        universe = load_ohlcv_universe(REAL_PRICES_CSV)
+        cfg = BenchmarkConfig(
+            step_bars=20,
+            min_history_bars=80,
+            min_future_bars=16,
+            max_dates=8,
+            max_phase=2,
+            min_avg_20d_dollar_volume_usd=1_000_000.0,
+            top_k_per_date=5,
+            cooldown_bars=10,
+        )
+        out_a = run_rolling_blind_benchmark(universe, repo_root=REPO_ROOT, config=cfg)
+        self.assertGreater(out_a["summary"]["benchmark_scope"]["cutoff_date_count"], 0)
+        self.assertGreater(len(out_a["contracts"]), 0)
+        # Strict provenance: AI/heuristic benchmark never produces human_chart_review.
+        for c in out_a["contracts"]:
+            self.assertNotEqual(c.label_source, "human_chart_review")
+
+        # Strict zero-lookahead: mutating all bars strictly AFTER last cutoff date cannot alter
+        # any pre-entry frozen contract!
+        last_cutoff = pd.Timestamp(out_a["summary"]["benchmark_scope"]["last_cutoff_date"])
+        mutated_univ = {}
+        for sym, df in universe.items():
+            copy = df.copy()
+            mask = copy.index > last_cutoff
+            if mask.any():
+                copy.loc[mask, ["Open", "High", "Low", "Close"]] *= 3.0
+            mutated_univ[sym] = copy
+        out_b = run_rolling_blind_benchmark(mutated_univ, repo_root=REPO_ROOT, config=cfg)
+        self.assertEqual(
+            [c.to_dict() for c in out_a["contracts"]],
+            [c.to_dict() for c in out_b["contracts"]],
+        )
+
+        # CLI benchmark end-to-end exports all 4 calibration artifacts cleanly.
+        with TemporaryDirectory() as tmp:
+            bm_dir = Path(tmp) / "bm_out"
+            rc = pa_screener.main(
+                [
+                    "benchmark",
+                    "--prices",
+                    str(REAL_PRICES_CSV),
+                    "--output-dir",
+                    str(bm_dir),
+                    "--step-bars",
+                    "25",
+                    "--max-dates",
+                    "6",
+                    "--min-dollar-volume",
+                    "1000000",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            for fname in (
+                "benchmark_contracts.csv",
+                "benchmark_results.csv",
+                "benchmark_summary.json",
+                "benchmark_report.md",
+            ):
+                self.assertTrue((bm_dir / fname).is_file(), f"missing {fname}")
+            summary = json.loads((bm_dir / "benchmark_summary.json").read_text(encoding="utf-8"))
+            self.assertIn("by_mtf_alignment", summary)
+            self.assertIn("by_confidence_bucket", summary)
+            self.assertIn("trap_diagnostics", summary)
+            self.assertIn("pattern_leaderboard", summary)
+            self.assertEqual(len(summary["results_file_sha256"]), 64)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from pa_research_screener.benchmark import (  # noqa: E402
+    BenchmarkConfig,
+    export_benchmark_bundle,
+    run_rolling_blind_benchmark,
+)
 from pa_research_screener.chart_renderer import render_review_chart  # noqa: E402
 from pa_research_screener.data_loader import (  # noqa: E402
     load_metadata_csv,
@@ -833,6 +838,66 @@ def _run_market_context(args: argparse.Namespace) -> dict:
     return context_public
 
 
+def _run_benchmark(args: argparse.Namespace) -> dict:
+    """Run P2 rolling blind historical replay benchmark and calibration report."""
+    symbols = _parse_csv_list(args.symbols)
+    if args.prices:
+        universe = load_ohlcv_universe(args.prices, symbols=symbols)
+    else:
+        universe = load_universe_from_cache(Path(args.cache_db).expanduser(), symbols=symbols)
+    if not universe:
+        raise SystemExit("No OHLCV bars loaded for benchmark.")
+
+    metadata = load_metadata_csv(args.metadata) if args.metadata else {}
+    patterns = _parse_csv_list(args.patterns)
+    cfg = BenchmarkConfig(
+        step_bars=args.step_bars,
+        min_history_bars=args.min_history_bars,
+        min_future_bars=args.min_future_bars,
+        start_date=args.start_date,
+        end_date=args.end_date,
+        max_dates=args.max_dates,
+        max_phase=args.max_phase,
+        enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        min_avg_20d_dollar_volume_usd=args.min_dollar_volume,
+        top_k_per_date=args.top_k,
+        min_space_r=args.min_space_r,
+        min_confidence=args.min_confidence,
+        enforce_hl_ema_gate=not args.no_hl_ema_gate,
+        require_two_year_for_actionable=args.strict_2y,
+        default_rr_target=args.rr_target,
+        max_hold_bars=args.max_hold_bars,
+        gap_policy=args.gap_policy,
+        cooldown_bars=args.cooldown_bars,
+        mtf_filter=args.mtf_filter,
+        commission=args.commission,
+        spread=args.spread,
+        cash=args.cash,
+    )
+    output = run_rolling_blind_benchmark(
+        universe,
+        repo_root=REPO_ROOT,
+        metadata_by_symbol=metadata,
+        config=cfg,
+    )
+    artifacts = export_benchmark_bundle(output, args.output_dir)
+    summary = output["summary"]
+    print(
+        json.dumps(
+            {
+                "stage": "benchmark",
+                "artifacts": artifacts,
+                "benchmark_scope": summary["benchmark_scope"],
+                "overall": summary["overall"],
+                "trap_diagnostics": summary["trap_diagnostics"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return {"artifacts": artifacts, "summary": summary}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Hybrid Al Brooks Price Action pattern recognizer, stock screener, and AI replay CLI."
@@ -1067,6 +1132,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_mc.add_argument("--as-of-date", default=None)
     p_mc.add_argument("--output", default=None, help="Optional output JSON path")
 
+    # --- benchmark (P2 rolling blind replay calibration across patterns & MTF) ---
+    p_bm = sub.add_parser(
+        "benchmark",
+        help="Run strictly causal rolling blind replay calibration across historical cutoffs",
+    )
+    p_bm.add_argument("--output-dir", required=True, help="Output directory for calibration CSV/JSON/MD")
+    p_bm.add_argument("--prices", default=None, help="Historical OHLCV CSV/Parquet/dir (uses --cache-db if omitted)")
+    p_bm.add_argument("--cache-db", default=str(DEFAULT_CACHE_DB))
+    p_bm.add_argument("--metadata", default=None)
+    p_bm.add_argument("--symbols", default=None)
+    p_bm.add_argument("--patterns", default=None)
+    p_bm.add_argument("--max-phase", type=int, choices=[1, 2], default=2)
+    p_bm.add_argument("--step-bars", type=int, default=5, help="Trading days between rolling cutoffs")
+    p_bm.add_argument("--min-history-bars", type=int, default=80)
+    p_bm.add_argument("--min-future-bars", type=int, default=16)
+    p_bm.add_argument("--start-date", default=None)
+    p_bm.add_argument("--end-date", default=None)
+    p_bm.add_argument("--max-dates", type=int, default=None)
+    p_bm.add_argument("--min-dollar-volume", type=float, default=50_000_000.0)
+    p_bm.add_argument("--top-k", type=int, default=5)
+    p_bm.add_argument("--min-space-r", type=float, default=1.0)
+    p_bm.add_argument("--min-confidence", type=float, default=0.45)
+    p_bm.add_argument("--no-hl-ema-gate", action="store_true")
+    p_bm.add_argument("--strict-2y", action="store_true")
+    p_bm.add_argument("--rr-target", type=float, default=2.0)
+    p_bm.add_argument("--max-hold-bars", type=int, default=15)
+    p_bm.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
+    p_bm.add_argument("--cooldown-bars", type=int, default=10)
+    p_bm.add_argument("--mtf-filter", default=None, help="Optional Weekly-Daily alignment filter (e.g. aligned)")
+    p_bm.add_argument("--commission", type=float, default=0.0)
+    p_bm.add_argument("--spread", type=float, default=0.0)
+    p_bm.add_argument("--cash", type=float, default=1_000_000.0)
+
     return parser
 
 
@@ -1105,6 +1203,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "market-context":
         _run_market_context(args)
+        return 0
+    if args.command == "benchmark":
+        _run_benchmark(args)
         return 0
     if args.command == "run":
         packet_path = _run_prepare(args)
