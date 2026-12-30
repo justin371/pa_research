@@ -21,6 +21,10 @@ from pa_research_screener.features import (
     extract_structural_levels,
 )
 from pa_research_screener.models import QuantSnapshot, SymbolMetadata
+from pa_research_screener.multi_timeframe import (
+    analyze_weekly_context,
+    evaluate_mtf_alignment,
+)
 from pa_research_screener.patterns_registry import FeatureContext, run_pattern_detectors
 
 
@@ -39,6 +43,8 @@ class PrefilterConfig:
     require_pattern_hint: bool = False
     max_candidates: int = 25
     enabled_patterns: tuple[str, ...] | None = None
+    max_phase: int = 2
+    include_weekly_context: bool = True
 
 
 def analyze_symbol_as_of(
@@ -151,6 +157,18 @@ def analyze_symbol_as_of(
         ctx,
         repo_root=repo_root,
         enabled_patterns=cfg.enabled_patterns,
+        max_phase=cfg.max_phase,
+    )
+
+    weekly_ctx = (
+        analyze_weekly_context(bars, actual_date, daily_atr14=latest_atr)
+        if cfg.include_weekly_context
+        else None
+    )
+    mtf_alignment, mtf_delta = (
+        evaluate_mtf_alignment(weekly_ctx, hints[0].direction)
+        if hints
+        else ("unknown", 0.0)
     )
 
     reasons: list[str] = []
@@ -183,7 +201,7 @@ def analyze_symbol_as_of(
     top_hint_score = hints[0].score if hints else 0.0
     cycle_bonus = 0.08 if market_cycle in {"strong_bull_trend", "strong_bear_trend", "broad_bull_channel", "broad_bear_channel"} else 0.03
     context_bonus = 0.05 if daily_context_window == ">=2y" else 0.0
-    prefilter_score = round(top_hint_score + cycle_bonus + context_bonus, 4)
+    prefilter_score = round(top_hint_score + cycle_bonus + context_bonus + mtf_delta, 4)
 
     return QuantSnapshot(
         symbol=symbol,
@@ -217,6 +235,8 @@ def analyze_symbol_as_of(
         prefilter_reasons=reasons,
         prefilter_score=prefilter_score,
         metadata=meta,
+        weekly_context=weekly_ctx.to_dict() if weekly_ctx is not None else None,
+        mtf_alignment=mtf_alignment,
     )
 
 

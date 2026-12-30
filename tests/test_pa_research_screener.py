@@ -56,7 +56,19 @@ from pa_research_screener.universe import (
     normalize_watchlist_token,
 )
 from pa_research_screener.geometry import snap_trade_geometry
-from pa_research_screener.models import AiReplayContract, VisionReview
+from pa_research_screener.models import (
+    ALL_ACTIVE_PATTERNS,
+    AiReplayContract,
+    PHASE1_ACTIVE_PATTERNS,
+    PHASE2_ACTIVE_PATTERNS,
+    VisionReview,
+)
+from pa_research_screener.multi_timeframe import (
+    analyze_weekly_context,
+    evaluate_mtf_alignment,
+    resample_daily_to_weekly_causal,
+)
+from pa_research_screener.patterns_registry import PATTERN_SPECS
 from pa_research_screener.prefilter import PrefilterConfig, analyze_symbol_as_of
 from pa_research_screener.replay_adapter import (
     AiReplayValidationError,
@@ -962,6 +974,188 @@ class PaResearchScreenerTests(unittest.TestCase):
             self.assertEqual(plan["targets"][0]["sector"], "Semiconductors")
             self.assertEqual(plan["targets"][0]["sector_state"], "bullish")
             self.assertEqual(plan["targets"][0]["market_state"], "bullish")
+
+    def test_p1_weekly_resampling_and_mtf_zero_lookahead(self):
+        # 120 business days (~24 weeks) of steady bull trend.
+        closes = [100.0 + i * 0.55 for i in range(120)]
+        bars = _make_bars(closes, start="2025-01-02", volume=5_000_000.0)
+        # Pick a Tuesday/Wednesday cutoff near bar 95 so the current week is mid-week partial.
+        cutoff_idx = next(i for i in range(88, 100) if pd.Timestamp(bars.index[i]).weekday() == 1)
+        cutoff = pd.Timestamp(bars.index[cutoff_idx]).strftime("%Y-%m-%d")
+
+        weekly_a, is_partial_a = resample_daily_to_weekly_causal(bars, cutoff)
+        self.assertTrue(is_partial_a)
+        self.assertEqual(pd.Timestamp(weekly_a.index[-1]).strftime("%Y-%m-%d"), cutoff)
+        ctx_a = analyze_weekly_context(bars, cutoff, daily_atr14=1.5)
+        self.assertIsNotNone(ctx_a)
+        assert ctx_a is not None
+        self.assertEqual(ctx_a.weekly_bias, "bullish")
+        self.assertEqual(ctx_a.week_end_date, cutoff)
+        self.assertEqual(evaluate_mtf_alignment(ctx_a, "long"), ("aligned", 0.05))
+        self.assertEqual(evaluate_mtf_alignment(ctx_a, "short"), ("counter", -0.04))
+
+        # Mutate the rest of the SAME week (Wed/Thu/Fri) and later weeks by -90%: zero lookahead!
+        bars_mut = bars.copy()
+        bars_mut.iloc[cutoff_idx + 1 :, bars_mut.columns.get_indexer(["Open", "High", "Low", "Close"])] *= 0.1
+        ctx_b = analyze_weekly_context(bars_mut, cutoff, daily_atr14=1.5)
+        self.assertEqual(ctx_a, ctx_b)
+
+        with TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "w1.png"
+            p2 = Path(tmp) / "w2.png"
+            sha1 = render_review_chart("TEST", bars, cutoff, p1, include_weekly_panel=True)
+            sha2 = render_review_chart("TEST", bars_mut, cutoff, p2, include_weekly_panel=True)
+            self.assertEqual(sha1, sha2)
+            self.assertGreater(p1.stat().st_size, 10_000)
+
+    def test_p1_all_phase2_detectors_registered_and_trigger(self):
+        # All 14 registered pattern codes (covering all 16 pattern families) have active specs.
+        spec_codes = {s.code for s in PATTERN_SPECS}
+        self.assertEqual(set(ALL_ACTIVE_PATTERNS), spec_codes)
+        for spec in PATTERN_SPECS:
+            if spec.code != "RANGE_EDGE":
+                self.assertIsNotNone(spec.detector, f"{spec.code} missing detector")
+
+        def _make_ohlc(rows: list[tuple[float, float, float, float, float]]) -> pd.DataFrame:
+            idx = pd.bdate_range("2025-01-02", periods=len(rows))
+            return pd.DataFrame(rows, index=idx, columns=["Open", "High", "Low", "Close", "Volume"])
+
+        # 1. Bullish MTR + Double Bottom: downtrend -> low at 80 -> rally above EMA20 to 92 -> retest 81 + bull bar
+        mtr_closes = (
+            [110.0 - i * 0.9 for i in range(32)]  # drops ~110 -> 82.1
+            + [81.0, 80.0, 81.2, 83.0, 85.5, 88.0, 90.5, 92.5, 91.8, 90.0, 87.5, 85.0, 83.0, 81.5, 80.8, 83.2]
+        )
+        mtr_df = _make_bars(mtr_closes, start="2025-01-02", spread=0.7, volume=4_000_000.0)
+        mtr_df.iloc[-1, mtr_df.columns.get_loc("Open")] = 80.9
+        mtr_df.iloc[-1, mtr_df.columns.get_loc("Low")] = 80.5
+        mtr_df.iloc[-1, mtr_df.columns.get_loc("Close")] = 83.5
+        mtr_df.iloc[-1, mtr_df.columns.get_loc("High")] = 83.9
+        mtr_snap = analyze_symbol_as_of(
+            "MTR_TEST", mtr_df, mtr_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=40, max_phase=2)
+        )
+        assert mtr_snap is not None
+        mtr_codes = {(h.pattern, h.direction) for h in mtr_snap.pattern_hints}
+        self.assertIn(("MTR", "long"), mtr_codes)
+        self.assertIn(("DOUBLE_TOP_BOTTOM", "long"), mtr_codes)
+
+        # Verify max_phase=1 excludes Phase 2 hints
+        mtr_p1 = analyze_symbol_as_of(
+            "MTR_TEST", mtr_df, mtr_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=40, max_phase=1)
+        )
+        assert mtr_p1 is not None
+        self.assertTrue(all(h.pattern in PHASE1_ACTIVE_PATTERNS for h in mtr_p1.pattern_hints))
+
+        # 2. Minervini VCP: Stage-2 bull uptrend + T1 (16%) -> T2 (8%) -> T3 (3%) + volume dry-up
+        vcp_rows: list[tuple[float, float, float, float, float]] = []
+        # 40 bars steady uptrend 100 -> 140
+        for i in range(40):
+            c = 100.0 + i * 1.0
+            vcp_rows.append((c - 0.5, c + 1.0, c - 1.0, c, 3_000_000.0))
+        # T1 (20 bars): wide oscillation 148 -> 126 (~15%)
+        t1_vals = [145, 148, 144, 138, 132, 128, 126, 129, 133, 137, 141, 144, 146, 143, 139, 135, 133, 136, 140, 143]
+        for c in t1_vals:
+            vcp_rows.append((c - 0.4, c + 1.0, c - 1.0, float(c), 3_200_000.0))
+        # T2 (12 bars): tighter oscillation 145 -> 136 (~6.2%)
+        t2_vals = [144, 145, 142, 139, 137, 136, 138, 140, 142, 144, 143, 142]
+        for c in t2_vals:
+            vcp_rows.append((c - 0.3, c + 0.6, c - 0.6, float(c), 2_200_000.0))
+        # T3 (8 bars): very tight 143.5 -> 141.0 (~2.2%) with low volume + breakout bar at last
+        t3_vals = [142.5, 143.0, 142.2, 141.8, 142.0, 142.6, 142.8, 143.1]
+        for c in t3_vals:
+            vcp_rows.append((c - 0.2, c + 0.35, c - 0.35, float(c), 1_100_000.0))
+        vcp_rows.append((143.0, 145.5, 142.9, 145.2, 4_500_000.0))
+        vcp_df = _make_ohlc(vcp_rows)
+        vcp_snap = analyze_symbol_as_of(
+            "VCP_TEST", vcp_df, vcp_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=60, max_phase=2)
+        )
+        assert vcp_snap is not None
+        self.assertIn(("VCP", "long"), {(h.pattern, h.direction) for h in vcp_snap.pattern_hints})
+
+        # 3. Two-Bar Reversal (2BR) & Opening Reversal at EMA20 / gap down
+        base_rows = [(100.0 + i * 0.4, 100.8 + i * 0.4, 99.6 + i * 0.4, 100.3 + i * 0.4, 3_000_000.0) for i in range(45)]
+        prev_c = base_rows[-1][3]
+        # Strong bear bar pulling back to EMA20, then gap-down open reversed to strong bull bar
+        base_rows.append((prev_c, prev_c + 0.2, prev_c - 2.6, prev_c - 2.4, 3_500_000.0))
+        c_bear = base_rows[-1][3]
+        base_rows.append((c_bear - 1.2, c_bear + 2.8, c_bear - 1.4, c_bear + 2.6, 4_200_000.0))
+        or_df = _make_ohlc(base_rows)
+        or_snap = analyze_symbol_as_of(
+            "OR_TEST", or_df, or_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=40, max_phase=2)
+        )
+        assert or_snap is not None
+        or_codes = {(h.pattern, h.direction) for h in or_snap.pattern_hints}
+        self.assertIn(("INSIDE_BAR_2BR", "long"), or_codes)
+        self.assertIn(("OPENING_REVERSAL", "long"), or_codes)
+
+        # 4. Final Flag exhaustion: strong rally -> 8-bar tight horizontal flag -> upside poke failing bearish
+        ff_rows = [(100.0 + i * 1.1, 100.8 + i * 1.1, 99.6 + i * 1.1, 100.5 + i * 1.1, 3_000_000.0) for i in range(36)]
+        top_px = ff_rows[-1][3]
+        for k in range(9):
+            o = top_px + (0.2 if k % 2 == 0 else -0.2)
+            c = top_px + (-0.2 if k % 2 == 0 else 0.2)
+            ff_rows.append((o, top_px + 0.7, top_px - 0.7, c, 2_500_000.0))
+        # Final upside poke then bearish reversal bar back into flag
+        ff_rows.append((top_px + 0.4, top_px + 2.0, top_px + 0.3, top_px + 1.6, 3_200_000.0))
+        ff_rows.append((top_px + 1.5, top_px + 1.8, top_px - 0.4, top_px - 0.1, 3_800_000.0))
+        ff_df = _make_ohlc(ff_rows)
+        ff_snap = analyze_symbol_as_of(
+            "FF_TEST", ff_df, ff_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=40, max_phase=2)
+        )
+        assert ff_snap is not None
+        self.assertIn(("FINAL_FLAG", "short"), {(h.pattern, h.direction) for h in ff_snap.pattern_hints})
+
+        # 5. Tight Bull Channel lower-rail touch
+        ch_rows = []
+        for i in range(45):
+            mid = 100.0 + i * 0.7 + (1.2 if (i % 6) in {1, 2} else (-1.0 if (i % 6) in {4, 5} else 0.0))
+            ch_rows.append((mid - 0.3, mid + 0.8, mid - 0.8, mid + 0.3, 3_000_000.0))
+        # Final bar touches lower channel rail and closes bullish
+        last_mid = 100.0 + 45 * 0.7 - 1.1
+        ch_rows.append((last_mid - 0.1, last_mid + 0.9, last_mid - 0.7, last_mid + 0.7, 3_100_000.0))
+        ch_df = _make_ohlc(ch_rows)
+        ch_snap = analyze_symbol_as_of(
+            "CH_TEST", ch_df, ch_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=40, max_phase=2)
+        )
+        assert ch_snap is not None
+        self.assertIn(("CHANNEL", "long"), {(h.pattern, h.direction) for h in ch_snap.pattern_hints})
+
+        # 6. Contracting Triangle + Head & Shoulders Top checks
+        tri_closes = (
+            [100.0] * 28
+            + [104, 108, 112, 110, 106, 102, 98, 101, 105, 109, 107, 104, 101, 103, 106, 107.5, 106, 103.5, 105, 108.5]
+        )
+        tri_df = _make_bars(tri_closes, start="2025-01-02", spread=0.45, volume=3_000_000.0)
+        tri_df.iloc[-1, tri_df.columns.get_loc("Open")] = 105.5
+        tri_df.iloc[-1, tri_df.columns.get_loc("Close")] = 109.2
+        tri_df.iloc[-1, tri_df.columns.get_loc("High")] = 109.5
+        tri_snap = analyze_symbol_as_of(
+            "TRI_TEST", tri_df, tri_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=35, max_phase=2)
+        )
+        assert tri_snap is not None
+        self.assertIn(("TRIANGLE", "long"), {(h.pattern, h.direction) for h in tri_snap.pattern_hints})
+
+        hs_closes = (
+            [100.0 + i * 0.2 for i in range(36)]
+            + [110, 113, 116, 114, 111, 108, 112, 116, 121, 118, 114, 109, 107, 110, 113, 115.8, 113.0]
+        )
+        hs_df = _make_bars(hs_closes, start="2025-01-02", spread=0.5, volume=3_000_000.0)
+        hs_df.iloc[-1, hs_df.columns.get_loc("Open")] = 115.5
+        hs_df.iloc[-1, hs_df.columns.get_loc("High")] = 116.0
+        hs_df.iloc[-1, hs_df.columns.get_loc("Close")] = 112.5
+        hs_df.iloc[-1, hs_df.columns.get_loc("Low")] = 112.0
+        hs_snap = analyze_symbol_as_of(
+            "HS_TEST", hs_df, hs_df.index[-1], repo_root=REPO_ROOT, config=PrefilterConfig(min_bars=35, max_phase=2)
+        )
+        assert hs_snap is not None
+        self.assertIn(("HEAD_SHOULDERS", "short"), {(h.pattern, h.direction) for h in hs_snap.pattern_hints})
+
+        # Ensure Phase 2 list constant covers all 9 Phase 2 detectors.
+        self.assertEqual(len(PHASE2_ACTIVE_PATTERNS), 9)
+
+        # Verify Weekly+Daily MTF context & alignment are populated on QuantSnapshot
+        self.assertIsNotNone(vcp_snap.weekly_context)
+        self.assertEqual(vcp_snap.weekly_context["weekly_bias"], "bullish")
+        self.assertEqual(vcp_snap.mtf_alignment, "aligned")
 
 
 if __name__ == "__main__":

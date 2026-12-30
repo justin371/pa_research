@@ -44,6 +44,20 @@ PHASE1_ACTIVE_PATTERNS = (
     "FAILED_BREAKOUT",
 )
 
+PHASE2_ACTIVE_PATTERNS = (
+    "MTR",
+    "FINAL_FLAG",
+    "CHANNEL",
+    "INSIDE_BAR_2BR",
+    "TRIANGLE",
+    "DOUBLE_TOP_BOTTOM",
+    "HEAD_SHOULDERS",
+    "VCP",
+    "OPENING_REVERSAL",
+)
+
+ALL_ACTIVE_PATTERNS = PHASE1_ACTIVE_PATTERNS + PHASE2_ACTIVE_PATTERNS
+
 SUPPORTED_INTERNAL_LABELS = ("H1", "H2", "L1", "L2", "H3", "L3", "none", "pending")
 H_L_LABELS = frozenset({"H1", "H2", "L1", "L2"})
 THIRD_PUSH_LABELS = frozenset({"H3", "L3"})
@@ -253,6 +267,8 @@ class QuantSnapshot:
     prefilter_reasons: list[str]
     prefilter_score: float
     metadata: SymbolMetadata
+    weekly_context: dict[str, Any] | None = None
+    mtf_alignment: str = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +303,8 @@ class QuantSnapshot:
             "prefilter_reasons": list(self.prefilter_reasons),
             "prefilter_score": self.prefilter_score,
             "metadata": self.metadata.to_dict(),
+            "weekly_context": dict(self.weekly_context) if self.weekly_context is not None else None,
+            "mtf_alignment": self.mtf_alignment,
         }
 
     @classmethod
@@ -331,6 +349,12 @@ class QuantSnapshot:
             prefilter_reasons=list(data.get("prefilter_reasons", [])),
             prefilter_score=float(data.get("prefilter_score", 0.0)),
             metadata=SymbolMetadata.from_dict(data.get("metadata", {"symbol": data["symbol"]})),
+            weekly_context=(
+                dict(data["weekly_context"])
+                if isinstance(data.get("weekly_context"), Mapping)
+                else None
+            ),
+            mtf_alignment=str(data.get("mtf_alignment", "unknown")),
         )
 
 

@@ -1,4 +1,4 @@
-"""Extensible Al Brooks pattern specification registry and Phase 1 coarse detectors."""
+"""Extensible Al Brooks pattern specification registry and Phase 1 + Phase 2 causal detectors."""
 
 from __future__ import annotations
 
@@ -625,6 +625,850 @@ def _detect_failed_breakout(df: pd.DataFrame, ctx: FeatureContext) -> list[Patte
     return hints
 
 
+def _detect_mtr(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Major Trend Reversal (MTR): trendline/EMA break + retest."""
+    n = len(df)
+    if n < 45:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    opens = df["Open"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    last = n - 1
+    bar_rng = max(float(highs[last] - lows[last]), 1e-9)
+    hints: list[PatternHint] = []
+
+    # --- Bullish MTR (Long): prior down-leg -> break above EMA20 -> HL or slight LL retest ---
+    bull_confirm = closes[last] > opens[last] or (closes[last] - lows[last]) / bar_rng >= 0.50
+    if bull_confirm:
+        prior_lows = [p for p in ctx.minor_swings if p.kind == "low" and 8 <= (last - p.bar_index) <= 45]
+        for p_low in reversed(prior_lows[-4:]):
+            pre_start = max(0, p_low.bar_index - 25)
+            prior_peak = float(np.max(highs[pre_start : p_low.bar_index])) if p_low.bar_index > pre_start else p_low.price
+            if (prior_peak - p_low.price) < 3.0 * atr:
+                continue
+            mid_slice_start = p_low.bar_index + 1
+            mid_slice_end = max(mid_slice_start + 1, last - 1)
+            broke_ema20 = bool(
+                np.any(closes[mid_slice_start:mid_slice_end] > ctx.ema20[mid_slice_start:mid_slice_end] + 0.15 * atr)
+            )
+            mid_high = float(np.max(highs[mid_slice_start:mid_slice_end]))
+            local_low = float(np.min(lows[max(0, last - 2) : last + 1]))
+            retest_delta = local_low - p_low.price
+            if broke_ema20 and (mid_high - p_low.price) >= 1.5 * atr and (-1.0 * atr <= retest_delta <= 2.2 * atr):
+                kind = "HL_MTR" if retest_delta >= 0 else "LL_MTR"
+                score = 0.64 + (0.08 if retest_delta >= 0 else 0.04) + (0.06 if closes[last] > opens[last] else 0.0)
+                hints.append(
+                    PatternHint(
+                        pattern="MTR",
+                        internal_label="none",
+                        direction="long",
+                        score=round(min(0.90, score), 3),
+                        a_leg_quality="not_applicable",
+                        b_leg_class="not_applicable",
+                        lineage_id=f"{ctx.symbol}:MTR_LONG:{p_low.date}:{ctx.as_of_date}",
+                        signal_bar_offset=0,
+                        stop_anchor_price=min(local_low, p_low.price),
+                        rationale=(
+                            f"Bull {kind}: prior down-leg {(prior_peak - p_low.price) / atr:.1f} ATR to "
+                            f"{p_low.price:.2f} ({p_low.date}), EMA20 break to {mid_high:.2f}, "
+                            f"retest low {local_low:.2f} with bullish confirmation"
+                        ),
+                    )
+                )
+                break
+
+    # --- Bearish MTR (Short): prior up-leg -> break below EMA20 -> LH or slight HH retest ---
+    bear_confirm = closes[last] < opens[last] or (highs[last] - closes[last]) / bar_rng >= 0.50
+    if bear_confirm:
+        prior_highs = [p for p in ctx.minor_swings if p.kind == "high" and 8 <= (last - p.bar_index) <= 45]
+        for p_high in reversed(prior_highs[-4:]):
+            pre_start = max(0, p_high.bar_index - 25)
+            prior_trough = float(np.min(lows[pre_start : p_high.bar_index])) if p_high.bar_index > pre_start else p_high.price
+            if (p_high.price - prior_trough) < 3.0 * atr:
+                continue
+            mid_slice_start = p_high.bar_index + 1
+            mid_slice_end = max(mid_slice_start + 1, last - 1)
+            broke_ema20 = bool(
+                np.any(closes[mid_slice_start:mid_slice_end] < ctx.ema20[mid_slice_start:mid_slice_end] - 0.15 * atr)
+            )
+            mid_low = float(np.min(lows[mid_slice_start:mid_slice_end]))
+            local_high = float(np.max(highs[max(0, last - 2) : last + 1]))
+            retest_delta = p_high.price - local_high
+            if broke_ema20 and (p_high.price - mid_low) >= 1.5 * atr and (-1.0 * atr <= retest_delta <= 2.2 * atr):
+                kind = "LH_MTR" if retest_delta >= 0 else "HH_MTR"
+                score = 0.64 + (0.08 if retest_delta >= 0 else 0.04) + (0.06 if closes[last] < opens[last] else 0.0)
+                hints.append(
+                    PatternHint(
+                        pattern="MTR",
+                        internal_label="none",
+                        direction="short",
+                        score=round(min(0.90, score), 3),
+                        a_leg_quality="not_applicable",
+                        b_leg_class="not_applicable",
+                        lineage_id=f"{ctx.symbol}:MTR_SHORT:{p_high.date}:{ctx.as_of_date}",
+                        signal_bar_offset=0,
+                        stop_anchor_price=max(local_high, p_high.price),
+                        rationale=(
+                            f"Bear {kind}: prior up-leg {(p_high.price - prior_trough) / atr:.1f} ATR to "
+                            f"{p_high.price:.2f} ({p_high.date}), EMA20 break to {mid_low:.2f}, "
+                            f"retest high {local_high:.2f} with bearish confirmation"
+                        ),
+                    )
+                )
+                break
+
+    return hints
+
+
+def _detect_final_flag(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Final Flag exhaustion after late-trend tight horizontal flag."""
+    n = len(df)
+    if n < 45:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    opens = df["Open"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    last = n - 1
+    hints: list[PatternHint] = []
+
+    flag_end = last - 2
+    flag_start = max(15, flag_end - 8)
+    flag_slice = df.iloc[flag_start : flag_end + 1]
+    if len(flag_slice) < 5:
+        return []
+    flag_high = float(flag_slice["High"].max())
+    flag_low = float(flag_slice["Low"].min())
+    flag_range = flag_high - flag_low
+    if flag_range > 2.6 * atr or flag_range <= 0:
+        return []
+
+    f_h = flag_slice["High"].to_numpy(dtype=float)
+    f_l = flag_slice["Low"].to_numpy(dtype=float)
+    overlaps = [
+        min(1.0, max(0.0, min(f_h[i], f_h[i - 1]) - max(f_l[i], f_l[i - 1])) / max(f_h[i] - f_l[i], 1e-9))
+        for i in range(1, len(f_h))
+    ]
+    if not overlaps or float(np.mean(overlaps)) < 0.45:
+        return []
+
+    prior_window = df.iloc[max(0, flag_start - 25) : flag_start]
+    if prior_window.empty:
+        return []
+    prior_min = float(prior_window["Low"].min())
+    prior_max = float(prior_window["High"].max())
+
+    recent_high = float(np.max(highs[flag_end + 1 : last + 1]))
+    if (
+        (flag_high - prior_min) >= 4.0 * atr
+        and recent_high > flag_high + 0.20 * atr
+        and closes[last] <= flag_high + 0.15 * atr
+        and closes[last] < opens[last]
+    ):
+        hints.append(
+            PatternHint(
+                pattern="FINAL_FLAG",
+                internal_label="none",
+                direction="short",
+                score=0.68,
+                a_leg_quality="not_applicable",
+                b_leg_class="not_applicable",
+                lineage_id=f"{ctx.symbol}:FF_SHORT:{ctx.as_of_date}",
+                signal_bar_offset=0,
+                stop_anchor_price=recent_high,
+                rationale=(
+                    f"Late-trend bull final flag [{flag_low:.2f}-{flag_high:.2f}] after "
+                    f"{(flag_high - prior_min) / atr:.1f} ATR rally; poke to {recent_high:.2f} "
+                    f"reversed back to {closes[last]:.2f}"
+                ),
+            )
+        )
+
+    recent_low = float(np.min(lows[flag_end + 1 : last + 1]))
+    if (
+        (prior_max - flag_low) >= 4.0 * atr
+        and recent_low < flag_low - 0.20 * atr
+        and closes[last] >= flag_low - 0.15 * atr
+        and closes[last] > opens[last]
+    ):
+        hints.append(
+            PatternHint(
+                pattern="FINAL_FLAG",
+                internal_label="none",
+                direction="long",
+                score=0.68,
+                a_leg_quality="not_applicable",
+                b_leg_class="not_applicable",
+                lineage_id=f"{ctx.symbol}:FF_LONG:{ctx.as_of_date}",
+                signal_bar_offset=0,
+                stop_anchor_price=recent_low,
+                rationale=(
+                    f"Late-trend bear final flag [{flag_low:.2f}-{flag_high:.2f}] after "
+                    f"{(prior_max - flag_low) / atr:.1f} ATR selloff; poke to {recent_low:.2f} "
+                    f"reversed back to {closes[last]:.2f}"
+                ),
+            )
+        )
+
+    return hints
+
+
+def _detect_channel(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Tight & Broad Channels with rail-touch location."""
+    n = len(df)
+    if n < 40:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    win = min(30, n - 1)
+    seg = df.iloc[-win:]
+    closes = seg["Close"].to_numpy(dtype=float)
+    highs = seg["High"].to_numpy(dtype=float)
+    lows = seg["Low"].to_numpy(dtype=float)
+    opens = seg["Open"].to_numpy(dtype=float)
+
+    x = np.arange(win - 1, dtype=float)
+    y = closes[:-1]
+    slope, intercept = np.polyfit(x, y, 1)
+    fitted = slope * x + intercept
+    ss_res = float(np.sum((y - fitted) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+    if r2 < 0.48:
+        return []
+
+    upper_off = float(np.max(highs[:-1] - fitted))
+    lower_off = float(np.min(lows[:-1] - fitted))
+    height_atr = (upper_off - lower_off) / atr
+    total_move_atr = (slope * (win - 1)) / atr
+    if not (1.2 <= height_atr <= 7.5):
+        return []
+
+    proj_mid = float(slope * (win - 1) + intercept)
+    proj_upper = proj_mid + upper_off
+    proj_lower = proj_mid + lower_off
+    last_c, last_o, last_h, last_l = float(closes[-1]), float(opens[-1]), float(highs[-1]), float(lows[-1])
+    is_tight = height_atr <= 3.6 and ctx.overlap_ratio_20 < 0.58
+    ch_kind = "tight" if is_tight else "broad"
+    hints: list[PatternHint] = []
+
+    if total_move_atr >= 2.2:
+        if last_l <= proj_lower + 0.70 * atr and last_c >= proj_lower - 0.35 * atr and last_c >= last_o:
+            hints.append(
+                PatternHint(
+                    pattern="CHANNEL",
+                    internal_label="none",
+                    direction="long",
+                    score=round(0.68 if is_tight else 0.62, 3),
+                    a_leg_quality="not_applicable",
+                    b_leg_class="controlled" if is_tight else "deep_but_late_controlled",
+                    lineage_id=f"{ctx.symbol}:CH_BULL_{ch_kind.upper()}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=min(last_l, proj_lower),
+                    rationale=(
+                        f"{ch_kind.title()} bull channel (R2={r2:.2f}, height={height_atr:.1f} ATR, "
+                        f"lower rail={proj_lower:.2f}): pullback holding lower rail with bull close {last_c:.2f}"
+                    ),
+                )
+            )
+        elif not is_tight and last_h >= proj_upper - 0.45 * atr and last_c < last_o:
+            hints.append(
+                PatternHint(
+                    pattern="CHANNEL",
+                    internal_label="none",
+                    direction="short",
+                    score=0.58,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:CH_BULL_BROAD_TOP:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=max(last_h, proj_upper),
+                    rationale=(
+                        f"Broad bull channel upper rail rejection (R2={r2:.2f}, upper rail={proj_upper:.2f}, "
+                        f"height={height_atr:.1f} ATR; counter-trend fade requires tight space audit)"
+                    ),
+                )
+            )
+
+    elif total_move_atr <= -2.2:
+        if last_h >= proj_upper - 0.70 * atr and last_c <= proj_upper + 0.35 * atr and last_c <= last_o:
+            hints.append(
+                PatternHint(
+                    pattern="CHANNEL",
+                    internal_label="none",
+                    direction="short",
+                    score=round(0.68 if is_tight else 0.62, 3),
+                    a_leg_quality="not_applicable",
+                    b_leg_class="controlled" if is_tight else "deep_but_late_controlled",
+                    lineage_id=f"{ctx.symbol}:CH_BEAR_{ch_kind.upper()}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=max(last_h, proj_upper),
+                    rationale=(
+                        f"{ch_kind.title()} bear channel (R2={r2:.2f}, height={height_atr:.1f} ATR, "
+                        f"upper rail={proj_upper:.2f}): rally holding upper rail with bear close {last_c:.2f}"
+                    ),
+                )
+            )
+        elif not is_tight and last_l <= proj_lower + 0.45 * atr and last_c > last_o:
+            hints.append(
+                PatternHint(
+                    pattern="CHANNEL",
+                    internal_label="none",
+                    direction="long",
+                    score=0.58,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:CH_BEAR_BROAD_BOT:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=min(last_l, proj_lower),
+                    rationale=(
+                        f"Broad bear channel lower rail rejection (R2={r2:.2f}, lower rail={proj_lower:.2f}, "
+                        f"height={height_atr:.1f} ATR; counter-trend fade requires tight space audit)"
+                    ),
+                )
+            )
+
+    return hints
+
+
+def _detect_inside_bar_2br(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for II / IOI inside bars and Two-Bar Reversals at key locations."""
+    n = len(df)
+    if n < 30:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    opens = df["Open"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    last = n - 1
+
+    ema20_now = float(ctx.ema20[-1])
+    near_ema20 = (
+        min(
+            abs(closes[last] - ema20_now),
+            abs(lows[last] - ema20_now),
+            abs(highs[last] - ema20_now),
+            abs(lows[last - 1] - ema20_now),
+            abs(highs[last - 1] - ema20_now),
+        )
+        <= 1.15 * atr
+    )
+    at_top = ctx.tr_position_60 >= 0.78
+    at_bot = ctx.tr_position_60 <= 0.22
+    if not (near_ema20 or at_top or at_bot):
+        return []
+
+    hints: list[PatternHint] = []
+
+    prev_rng = float(highs[last - 1] - lows[last - 1])
+    curr_rng = float(highs[last] - lows[last])
+    prev_body = _bar_body_ratio(opens[last - 1], highs[last - 1], lows[last - 1], closes[last - 1])
+    curr_body = _bar_body_ratio(opens[last], highs[last], lows[last], closes[last])
+    if prev_rng >= 0.85 * atr and curr_rng >= 0.85 * atr and prev_body >= 0.55 and curr_body >= 0.55:
+        prev_mid = 0.5 * (opens[last - 1] + closes[last - 1])
+        if (
+            closes[last - 1] < opens[last - 1]
+            and closes[last] > opens[last]
+            and closes[last] >= prev_mid
+            and (at_bot or (near_ema20 and ctx.ema20_slope != "down"))
+        ):
+            hints.append(
+                PatternHint(
+                    pattern="INSIDE_BAR_2BR",
+                    internal_label="none",
+                    direction="long",
+                    score=0.67,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:2BR_LONG:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=min(float(lows[last]), float(lows[last - 1])),
+                    rationale=(
+                        f"Bull Two-Bar Reversal (2BR) at {'range bottom' if at_bot else 'EMA20'}: "
+                        f"strong bear bar reversed by strong bull close {closes[last]:.2f}"
+                    ),
+                )
+            )
+        elif (
+            closes[last - 1] > opens[last - 1]
+            and closes[last] < opens[last]
+            and closes[last] <= prev_mid
+            and (at_top or (near_ema20 and ctx.ema20_slope != "up"))
+        ):
+            hints.append(
+                PatternHint(
+                    pattern="INSIDE_BAR_2BR",
+                    internal_label="none",
+                    direction="short",
+                    score=0.67,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:2BR_SHORT:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=max(float(highs[last]), float(highs[last - 1])),
+                    rationale=(
+                        f"Bear Two-Bar Reversal (2BR) at {'range top' if at_top else 'EMA20'}: "
+                        f"strong bull bar reversed by strong bear close {closes[last]:.2f}"
+                    ),
+                )
+            )
+
+    def _is_inside(idx: int) -> bool:
+        return idx >= 1 and highs[idx] <= highs[idx - 1] and lows[idx] >= lows[idx - 1]
+
+    def _is_outside(idx: int) -> bool:
+        return idx >= 1 and highs[idx] >= highs[idx - 1] and lows[idx] <= lows[idx - 1]
+
+    is_ii = _is_inside(last) and _is_inside(last - 1)
+    is_ioi = _is_inside(last) and _is_outside(last - 1) and _is_inside(last - 2)
+    if is_ii or is_ioi:
+        tag = "IOI" if is_ioi else "II"
+        if ctx.ema20_slope == "up" or (at_bot and closes[last] >= opens[last]):
+            direction = "long"
+            stop_px = float(lows[last - 2 if is_ii else last - 1])
+        elif ctx.ema20_slope == "down" or (at_top and closes[last] <= opens[last]):
+            direction = "short"
+            stop_px = float(highs[last - 2 if is_ii else last - 1])
+        else:
+            direction = "long" if closes[last] >= opens[last] else "short"
+            stop_px = float(lows[last - 1]) if direction == "long" else float(highs[last - 1])
+        hints.append(
+            PatternHint(
+                pattern="INSIDE_BAR_2BR",
+                internal_label="none",
+                direction=direction,
+                score=0.63 if is_ioi else 0.61,
+                a_leg_quality="not_applicable",
+                b_leg_class="not_applicable",
+                lineage_id=f"{ctx.symbol}:{tag}_{direction.upper()}:{ctx.as_of_date}",
+                signal_bar_offset=0,
+                stop_anchor_price=stop_px,
+                rationale=(
+                    f"Brooks {tag} tight breakout-mode compression near "
+                    f"{'EMA20' if near_ema20 else 'range edge'} (TR pos={ctx.tr_position_60:.0%})"
+                ),
+            )
+        )
+
+    return hints
+
+
+def _detect_triangle(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Contracting and Expanding Triangles (>=4 alternating pivots)."""
+    n = len(df)
+    if n < 45:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    last = n - 1
+    hs = [p for p in ctx.minor_swings if p.kind == "high" and (last - p.bar_index) <= 65]
+    ls = [p for p in ctx.minor_swings if p.kind == "low" and (last - p.bar_index) <= 65]
+    if len(hs) < 2 or len(ls) < 2:
+        return []
+
+    h1, h2 = hs[-2], hs[-1]
+    l1, l2 = ls[-2], ls[-1]
+    opens = df["Open"].to_numpy(dtype=float)
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    hints: list[PatternHint] = []
+
+    init_span = h1.price - l1.price
+    curr_span = h2.price - l2.price
+    if (
+        h2.price < h1.price - 0.15 * atr
+        and l2.price > l1.price + 0.15 * atr
+        and init_span > 1.5 * atr
+        and 0 < curr_span <= 0.82 * init_span
+    ):
+        if closes[last] > opens[last] and (closes[last] >= h2.price - 0.25 * atr or lows[last] <= l2.price + 0.45 * atr):
+            hints.append(
+                PatternHint(
+                    pattern="TRIANGLE",
+                    internal_label="none",
+                    direction="long",
+                    score=0.65,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:TRI_CONTRACT_LONG:{h1.date}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=min(float(lows[last]), l2.price),
+                    rationale=(
+                        f"Contracting triangle (H:{h1.price:.2f}->{h2.price:.2f}, L:{l1.price:.2f}->{l2.price:.2f}): "
+                        f"bullish push/breakout close {closes[last]:.2f}"
+                    ),
+                )
+            )
+        elif closes[last] < opens[last] and (closes[last] <= l2.price + 0.25 * atr or highs[last] >= h2.price - 0.45 * atr):
+            hints.append(
+                PatternHint(
+                    pattern="TRIANGLE",
+                    internal_label="none",
+                    direction="short",
+                    score=0.65,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:TRI_CONTRACT_SHORT:{h1.date}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=max(float(highs[last]), h2.price),
+                    rationale=(
+                        f"Contracting triangle (H:{h1.price:.2f}->{h2.price:.2f}, L:{l1.price:.2f}->{l2.price:.2f}): "
+                        f"bearish push/breakdown close {closes[last]:.2f}"
+                    ),
+                )
+            )
+
+    if h2.price > h1.price + 0.20 * atr and l2.price < l1.price - 0.20 * atr:
+        local_h = float(np.max(highs[max(0, last - 2) : last + 1]))
+        local_l = float(np.min(lows[max(0, last - 2) : last + 1]))
+        if local_h >= h2.price - 0.10 * atr and closes[last] < opens[last]:
+            hints.append(
+                PatternHint(
+                    pattern="TRIANGLE",
+                    internal_label="none",
+                    direction="short",
+                    score=0.63,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:TRI_EXPAND_SHORT:{h1.date}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=max(local_h, h2.price),
+                    rationale=(
+                        f"Expanding triangle top rejection (H:{h1.price:.2f}->{h2.price:.2f}->{local_h:.2f}, "
+                        f"L:{l1.price:.2f}->{l2.price:.2f})"
+                    ),
+                )
+            )
+        elif local_l <= l2.price + 0.10 * atr and closes[last] > opens[last]:
+            hints.append(
+                PatternHint(
+                    pattern="TRIANGLE",
+                    internal_label="none",
+                    direction="long",
+                    score=0.63,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:TRI_EXPAND_LONG:{l1.date}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=min(local_l, l2.price),
+                    rationale=(
+                        f"Expanding triangle bottom rejection (L:{l1.price:.2f}->{l2.price:.2f}->{local_l:.2f}, "
+                        f"H:{h1.price:.2f}->{h2.price:.2f})"
+                    ),
+                )
+            )
+
+    return hints
+
+
+def _detect_double_top_bottom(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Double Top / Double Bottom with required separation & depth."""
+    n = len(df)
+    if n < 40:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    opens = df["Open"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    last = n - 1
+    bar_rng = max(float(highs[last] - lows[last]), 1e-9)
+    hints: list[PatternHint] = []
+
+    if closes[last] > opens[last] or (closes[last] - lows[last]) / bar_rng >= 0.48:
+        local_low = float(np.min(lows[max(0, last - 2) : last + 1]))
+        prior_lows = [p for p in ctx.minor_swings if p.kind == "low" and 6 <= (last - p.bar_index) <= 65]
+        for p1 in reversed(prior_lows[-6:]):
+            if abs(local_low - p1.price) > 0.65 * atr:
+                continue
+            mid_high = float(np.max(highs[p1.bar_index + 1 : max(p1.bar_index + 2, last - 1)]))
+            if (mid_high - max(p1.price, local_low)) < 1.5 * atr:
+                continue
+            flag_note = "bull flag continuation" if ctx.ema50_slope == "up" else "bottom reversal test"
+            hints.append(
+                PatternHint(
+                    pattern="DOUBLE_TOP_BOTTOM",
+                    internal_label="none",
+                    direction="long",
+                    score=0.66 if ctx.ema50_slope == "up" else 0.62,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:DB:{p1.date}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=min(local_low, p1.price),
+                    rationale=(
+                        f"Double Bottom ({flag_note}): L1={p1.price:.2f} ({p1.date}), "
+                        f"neckline={mid_high:.2f}, L2={local_low:.2f} with bullish confirmation"
+                    ),
+                )
+            )
+            break
+
+    if closes[last] < opens[last] or (highs[last] - closes[last]) / bar_rng >= 0.48:
+        local_high = float(np.max(highs[max(0, last - 2) : last + 1]))
+        prior_highs = [p for p in ctx.minor_swings if p.kind == "high" and 6 <= (last - p.bar_index) <= 65]
+        for p1 in reversed(prior_highs[-6:]):
+            if abs(local_high - p1.price) > 0.65 * atr:
+                continue
+            mid_low = float(np.min(lows[p1.bar_index + 1 : max(p1.bar_index + 2, last - 1)]))
+            if (min(p1.price, local_high) - mid_low) < 1.5 * atr:
+                continue
+            flag_note = "bear flag continuation" if ctx.ema50_slope == "down" else "top reversal test"
+            hints.append(
+                PatternHint(
+                    pattern="DOUBLE_TOP_BOTTOM",
+                    internal_label="none",
+                    direction="short",
+                    score=0.66 if ctx.ema50_slope == "down" else 0.62,
+                    a_leg_quality="not_applicable",
+                    b_leg_class="not_applicable",
+                    lineage_id=f"{ctx.symbol}:DT:{p1.date}:{ctx.as_of_date}",
+                    signal_bar_offset=0,
+                    stop_anchor_price=max(local_high, p1.price),
+                    rationale=(
+                        f"Double Top ({flag_note}): H1={p1.price:.2f} ({p1.date}), "
+                        f"neckline={mid_low:.2f}, H2={local_high:.2f} with bearish confirmation"
+                    ),
+                )
+            )
+            break
+
+    return hints
+
+
+def _detect_head_shoulders(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Head-and-Shoulders Top / Inverse H&S Bottom."""
+    n = len(df)
+    if n < 50:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    opens = df["Open"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    last = n - 1
+    hints: list[PatternHint] = []
+
+    recent_h = [p for p in ctx.minor_swings if p.kind == "high" and (last - p.bar_index) <= 75]
+    if len(recent_h) >= 2 and closes[last] < opens[last]:
+        ls, head = recent_h[-2], recent_h[-1]
+        rs = float(np.max(highs[max(head.bar_index + 3, last - 3) : last + 1])) if (last - head.bar_index) >= 5 else 0.0
+        if (
+            rs > 0
+            and (head.bar_index - ls.bar_index) >= 5
+            and head.price > ls.price + 0.45 * atr
+            and rs < head.price - 0.25 * atr
+            and abs(rs - ls.price) <= 1.0 * atr
+        ):
+            nl1 = float(np.min(lows[ls.bar_index + 1 : head.bar_index]))
+            nl2 = float(np.min(lows[head.bar_index + 1 : last]))
+            neckline = min(nl1, nl2)
+            if (head.price - neckline) >= 1.8 * atr:
+                caveat = "; caution: strong bull context may turn into bull flag" if ctx.ema50_slope == "up" else ""
+                hints.append(
+                    PatternHint(
+                        pattern="HEAD_SHOULDERS",
+                        internal_label="none",
+                        direction="short",
+                        score=0.61,
+                        a_leg_quality="not_applicable",
+                        b_leg_class="not_applicable",
+                        lineage_id=f"{ctx.symbol}:HS_TOP:{head.date}:{ctx.as_of_date}",
+                        signal_bar_offset=0,
+                        stop_anchor_price=rs,
+                        rationale=(
+                            f"H&S Top: LS={ls.price:.2f}, Head={head.price:.2f} ({head.date}), "
+                            f"RS={rs:.2f}, neckline~{neckline:.2f}{caveat}"
+                        ),
+                    )
+                )
+
+    recent_l = [p for p in ctx.minor_swings if p.kind == "low" and (last - p.bar_index) <= 75]
+    if len(recent_l) >= 2 and closes[last] > opens[last]:
+        ls, head = recent_l[-2], recent_l[-1]
+        rs = float(np.min(lows[max(head.bar_index + 3, last - 3) : last + 1])) if (last - head.bar_index) >= 5 else 0.0
+        if (
+            rs > 0
+            and (head.bar_index - ls.bar_index) >= 5
+            and head.price < ls.price - 0.45 * atr
+            and rs > head.price + 0.25 * atr
+            and abs(rs - ls.price) <= 1.0 * atr
+        ):
+            nl1 = float(np.max(highs[ls.bar_index + 1 : head.bar_index]))
+            nl2 = float(np.max(highs[head.bar_index + 1 : last]))
+            neckline = max(nl1, nl2)
+            if (neckline - head.price) >= 1.8 * atr:
+                caveat = "; caution: strong bear context may turn into bear flag" if ctx.ema50_slope == "down" else ""
+                hints.append(
+                    PatternHint(
+                        pattern="HEAD_SHOULDERS",
+                        internal_label="none",
+                        direction="long",
+                        score=0.61,
+                        a_leg_quality="not_applicable",
+                        b_leg_class="not_applicable",
+                        lineage_id=f"{ctx.symbol}:IHS_BOT:{head.date}:{ctx.as_of_date}",
+                        signal_bar_offset=0,
+                        stop_anchor_price=rs,
+                        rationale=(
+                            f"Inverse H&S Bottom: LS={ls.price:.2f}, Head={head.price:.2f} ({head.date}), "
+                            f"RS={rs:.2f}, neckline~{neckline:.2f}{caveat}"
+                        ),
+                    )
+                )
+
+    return hints
+
+
+def _detect_vcp(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 causal detector for Minervini VCP (Stage 2 uptrend + progressive T1>T2>T3 contraction)."""
+    n = len(df)
+    if n < 65:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    volumes = df["Volume"].to_numpy(dtype=float)
+    last = n - 1
+
+    if closes[last] <= float(ctx.ema50[-1]) or ctx.ema50_slope == "down":
+        return []
+    if ctx.ema200 is not None and closes[last] <= float(ctx.ema200[-1]):
+        return []
+    hi_120 = float(np.max(highs[max(0, last - 119) : last + 1]))
+    if hi_120 <= 0 or closes[last] < 0.72 * hi_120:
+        return []
+
+    s1_h, s1_l = float(np.max(highs[last - 40 : last - 20])), float(np.min(lows[last - 40 : last - 20]))
+    s2_h, s2_l = float(np.max(highs[last - 20 : last - 8])), float(np.min(lows[last - 20 : last - 8]))
+    s3_h, s3_l = float(np.max(highs[last - 8 : last])), float(np.min(lows[last - 8 : last]))
+    r1 = (s1_h - s1_l) / max(s1_h, 1e-9)
+    r2 = (s2_h - s2_l) / max(s2_h, 1e-9)
+    r3 = (s3_h - s3_l) / max(s3_h, 1e-9)
+    if not (r1 >= 0.05 and r2 < r1 * 0.85 and r3 < r2 * 0.85 and r3 <= 0.55 * r1):
+        return []
+
+    avg_vol_base = float(np.mean(volumes[last - 40 : last - 8])) if np.any(volumes[last - 40 : last - 8] > 0) else 0.0
+    avg_vol_tight = float(np.mean(volumes[last - 8 : last])) if np.any(volumes[last - 8 : last] > 0) else 0.0
+    vol_dry_up = avg_vol_base > 0 and avg_vol_tight < avg_vol_base * 0.92
+    pivot_breakout = closes[last] > s3_h and closes[last] > float(df["Open"].iloc[-1])
+    if not (vol_dry_up or pivot_breakout):
+        return []
+
+    score = 0.68 + (0.08 if vol_dry_up else 0.0) + (0.08 if pivot_breakout else 0.0)
+    return [
+        PatternHint(
+            pattern="VCP",
+            internal_label="none",
+            direction="long",
+            score=round(min(0.92, score), 3),
+            a_leg_quality="not_applicable",
+            b_leg_class="controlled",
+            lineage_id=f"{ctx.symbol}:VCP:{ctx.as_of_date}",
+            signal_bar_offset=0,
+            stop_anchor_price=min(s3_l, float(lows[last])),
+            rationale=(
+                f"Minervini VCP Stage-2 contraction T1={r1:.1%} -> T2={r2:.1%} -> T3={r3:.1%}, "
+                f"pivot={s3_h:.2f}, vol_dry_up={vol_dry_up}, pivot_breakout={pivot_breakout}"
+            ),
+        )
+    ]
+
+
+def _detect_opening_reversal(df: pd.DataFrame, ctx: FeatureContext) -> list[PatternHint]:
+    """Phase 2 Daily proxy detector for Opening Reversal (gap / open-drive rejection bar)."""
+    n = len(df)
+    if n < 25:
+        return []
+    atr = float(ctx.atr14[-1])
+    if atr <= 0:
+        return []
+
+    opens = df["Open"].to_numpy(dtype=float)
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    last = n - 1
+    rng = float(highs[last] - lows[last])
+    if rng < 0.85 * atr:
+        return []
+    body_ratio = _bar_body_ratio(opens[last], highs[last], lows[last], closes[last])
+    if body_ratio < 0.50:
+        return []
+
+    gap = opens[last] - closes[last - 1]
+    close_pos = (closes[last] - lows[last]) / max(rng, 1e-9)
+    hints: list[PatternHint] = []
+
+    if (gap <= -0.50 * atr or lows[last] < lows[last - 1] - 0.45 * atr) and closes[last] > opens[last] and closes[last] >= closes[last - 1] and close_pos >= 0.70:
+        hints.append(
+            PatternHint(
+                pattern="OPENING_REVERSAL",
+                internal_label="none",
+                direction="long",
+                score=0.64,
+                a_leg_quality="not_applicable",
+                b_leg_class="not_applicable",
+                lineage_id=f"{ctx.symbol}:OR_LONG:{ctx.as_of_date}",
+                signal_bar_offset=0,
+                stop_anchor_price=float(lows[last]),
+                rationale=(
+                    f"Daily gap/open-drive reversal proxy (verify 5m/15m intraday OR on TradingView): "
+                    f"open {opens[last]:.2f} vs prev close {closes[last - 1]:.2f}, reversed to strong close {closes[last]:.2f}"
+                ),
+            )
+        )
+
+    if (gap >= 0.50 * atr or highs[last] > highs[last - 1] + 0.45 * atr) and closes[last] < opens[last] and closes[last] <= closes[last - 1] and close_pos <= 0.30:
+        hints.append(
+            PatternHint(
+                pattern="OPENING_REVERSAL",
+                internal_label="none",
+                direction="short",
+                score=0.64,
+                a_leg_quality="not_applicable",
+                b_leg_class="not_applicable",
+                lineage_id=f"{ctx.symbol}:OR_SHORT:{ctx.as_of_date}",
+                signal_bar_offset=0,
+                stop_anchor_price=float(highs[last]),
+                rationale=(
+                    f"Daily gap/open-drive reversal proxy (verify 5m/15m intraday OR on TradingView): "
+                    f"open {opens[last]:.2f} vs prev close {closes[last - 1]:.2f}, reversed to weak close {closes[last]:.2f}"
+                ),
+            )
+        )
+
+    return hints
+
+
 PATTERN_SPECS: tuple[PatternSpec, ...] = (
     PatternSpec(
         code="ABC_CONT",
@@ -692,7 +1536,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         ),
         detector=_detect_failed_breakout,
     ),
-    # --- Phase 2 catalog specs (declarative now; plug in detectors without core refactor) ---
+    # --- Phase 2 detectors (all 16 pattern families now causally covered) ---
     PatternSpec(
         code="MTR",
         name_zh="主要趋势反转（Major Trend Reversal）",
@@ -702,6 +1546,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         vision_checklist=(
             "先有趋势线破坏，再测试原趋势极值（更高低/更低高或双顶底），最后等待反向二次确认",
         ),
+        detector=_detect_mtr,
     ),
     PatternSpec(
         code="FINAL_FLAG",
@@ -710,6 +1555,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("pullback", "reversal"),
         vision_checklist=("趋势后段横向紧压缩后最后一次冲刺乏力并迅速回落测试旗形",),
+        detector=_detect_final_flag,
     ),
     PatternSpec(
         code="CHANNEL",
@@ -718,6 +1564,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("pullback", "pressure"),
         vision_checklist=("区分紧通道（只顺势回调）与宽通道（双向高抛低吸但偏趋势方向）",),
+        detector=_detect_channel,
     ),
     PatternSpec(
         code="INSIDE_BAR_2BR",
@@ -726,6 +1573,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("reversal", "pressure"),
         vision_checklist=("仅在关键位置和清晰背景中作为触发信号，不在区间噪音中孤立使用",),
+        detector=_detect_inside_bar_2br,
     ),
     PatternSpec(
         code="TRIANGLE",
@@ -734,6 +1582,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("range", "breakout"),
         vision_checklist=("确认多点收敛或扩张边界，关注第 4-5 推突破接受或失败突破",),
+        detector=_detect_triangle,
     ),
     PatternSpec(
         code="DOUBLE_TOP_BOTTOM",
@@ -742,6 +1591,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("double top", "reversal"),
         vision_checklist=("确认两次有明显分离的测试，结合背景区分牛/熊旗延续与真正反转",),
+        detector=_detect_double_top_bottom,
     ),
     PatternSpec(
         code="HEAD_SHOULDERS",
@@ -750,6 +1600,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("reversal", "double top"),
         vision_checklist=("识别真实颈线与右肩控制权变化，多数头肩形态在趋势中其实是延续旗形",),
+        detector=_detect_head_shoulders,
     ),
     PatternSpec(
         code="VCP",
@@ -758,6 +1609,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("breakout", "pullback"),
         vision_checklist=("独立体系：强势多头背景下波幅与量能逐级收缩，关注清晰 pivot 突破",),
+        detector=_detect_vcp,
     ),
     PatternSpec(
         code="OPENING_REVERSAL",
@@ -766,6 +1618,7 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
         phase=2,
         brooks_query_terms=("reversal", "breakout"),
         vision_checklist=("低周期/日内为主：开盘第一波测试重要边界后失败反向确认",),
+        detector=_detect_opening_reversal,
     ),
 )
 
@@ -832,6 +1685,7 @@ def run_pattern_detectors(
     *,
     repo_root: Path,
     enabled_patterns: Sequence[str] | None = None,
+    max_phase: int = 2,
 ) -> list[PatternHint]:
     """Run all active registered pattern hint detectors strictly causally."""
     allowed = {p.strip().upper() for p in enabled_patterns} if enabled_patterns else None
@@ -839,6 +1693,8 @@ def run_pattern_detectors(
     seen_detectors: set[int] = set()
 
     for spec in PATTERN_SPECS:
+        if spec.phase > max_phase:
+            continue
         if spec.detector is None:
             continue
         if id(spec.detector) in seen_detectors:
