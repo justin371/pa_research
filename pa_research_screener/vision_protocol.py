@@ -246,6 +246,24 @@ def _competing_hypothesis_for(pattern: str, direction: str) -> str:
         return "区间边缘测试可能转化为真实突破（BOP 接受），需防范第二腿陷阱与强趋势 K 线直接穿透边界。"
     if pattern == "FAILED_BREAKOUT":
         return "短暂收回区间可能只是突破后的常规回踩（BOP），若次日重新收于边界外则反转失效。"
+    if pattern == "MTR":
+        return "主要趋势反转约有较高比例演化为宽幅交易区间或原趋势延续旗形，需二次确认且防范假反转。"
+    if pattern == "FINAL_FLAG":
+        return "看似最终旗形的紧缩结构仍可能在强买/卖盘推动下继续阶梯式延伸，反向突破前不可提前抢跑。"
+    if pattern == "CHANNEL":
+        return "通道边缘触及可能演化为顺势加速突破或反破通道线转为交易区间，逆通道轨道交易风险较高。"
+    if pattern == "INSIDE_BAR_2BR":
+        return "内包 K/双 K 反转在缺乏清晰父级位置时容易沦为突破模式双向扫损，需以母 K 极值作为严格失效位。"
+    if pattern == "TRIANGLE":
+        return "三角形突破极易出现首次假突破后反向运行，需警惕区间中部无序摆动与扩张扫损。"
+    if pattern == "DOUBLE_TOP_BOTTOM":
+        return "强趋势中的双顶/双底多数是顺势旗形而非反转，需结合父级趋势与颈线突破确认。"
+    if pattern == "HEAD_SHOULDERS":
+        return "多数头肩结构在趋势背景下实际扮演延续旗形角色，颈线未有效跌破/涨破前反转尚未确立。"
+    if pattern == "VCP":
+        return "波动收缩末端若缺乏量能放大与强跟随收盘，易退化为失败突破（Squat）并回落至前一级整理箱体。"
+    if pattern == "OPENING_REVERSAL":
+        return "日线跳空反收仅作日内开盘反转代理信号，仍需 5m/15m 结构与次日跟随确认，防范隔夜消息噪音。"
     return "当前结构缺乏足够的方向性优势，市场可能维持无序震荡。"
 
 

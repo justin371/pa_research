@@ -44,7 +44,8 @@ python scripts/pa_screener.py cache-scan --as-of-date <YYYY-MM-DD> --output-dir 
 - **If `cache-scan` (or one-shot `fetch-scan`) succeeds (exit 0)**: read `<run_dir>/market_context.json`
   for the causal market/sector regime and `<run_dir>/web_capture_plan.json` for the shortlisted
   tickers, TradingView URLs, sector tags, earnings flags, causal **Weekly+Daily** alignment
-  (`mtf_alignment`, `weekly_context`), and Stage 1 coarse Brooks hints across all 16 registered
+  (`mtf_alignment`, `weekly_context` — note `select`/`benchmark` block `counter` Weekly-trend
+  setups by default as `valid_no_trade` unless `--allow-counter-weekly` is explicitly passed), and Stage 1 coarse Brooks hints across all 16 registered
   pattern families (`--max-phase 2` default: Phase 1 `ABC_CONT`/`BOP`/`H3_L3`/`RANGE_EDGE`/`FAILED_BREAKOUT`
   + Phase 2 `MTR`/`FINAL_FLAG`/`CHANNEL`/`INSIDE_BAR_2BR`/`TRIANGLE`/`DOUBLE_TOP_BOTTOM`/`HEAD_SHOULDERS`/`VCP`/`OPENING_REVERSAL`).
 - **If online sync is unavailable (no cached DB and network/provider unreachable)**: immediately

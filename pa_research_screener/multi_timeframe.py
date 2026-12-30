@@ -100,28 +100,28 @@ def resample_daily_to_weekly_causal(
         return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"]), False
 
     iso = daily.index.isocalendar()
-    week_keys = [f"{int(y)}-W{int(w):02d}" for y, w in zip(iso["year"], iso["week"])]
+    week_codes = iso["year"].to_numpy(dtype=np.int64) * 100 + iso["week"].to_numpy(dtype=np.int64)
+    # Identify contiguous ISO week boundaries in O(N) numpy instead of Python groupby loops.
+    change_idx = np.flatnonzero(np.concatenate(([True], week_codes[1:] != week_codes[:-1], [True])))
+    opens = daily["Open"].to_numpy(dtype=float)
+    highs = daily["High"].to_numpy(dtype=float)
+    lows = daily["Low"].to_numpy(dtype=float)
+    closes = daily["Close"].to_numpy(dtype=float)
+    vols = daily["Volume"].to_numpy(dtype=float)
+    dates = daily.index
 
-    grouped = daily.copy()
-    grouped["_week_key"] = week_keys
-    grouped["_bar_date"] = daily.index
+    w_dates = [dates[end - 1] for end in change_idx[1:]]
+    w_open = [float(opens[s]) for s in change_idx[:-1]]
+    w_high = [float(np.max(highs[s:e])) for s, e in zip(change_idx[:-1], change_idx[1:])]
+    w_low = [float(np.min(lows[s:e])) for s, e in zip(change_idx[:-1], change_idx[1:])]
+    w_close = [float(closes[e - 1]) for e in change_idx[1:]]
+    w_vol = [float(np.sum(vols[s:e])) for s, e in zip(change_idx[:-1], change_idx[1:])]
 
-    rows: list[dict[str, Any]] = []
-    for _, grp in grouped.groupby("_week_key", sort=False):
-        rows.append(
-            {
-                "Date": pd.Timestamp(grp["_bar_date"].iloc[-1]),
-                "Open": float(grp["Open"].iloc[0]),
-                "High": float(grp["High"].max()),
-                "Low": float(grp["Low"].min()),
-                "Close": float(grp["Close"].iloc[-1]),
-                "Volume": float(grp["Volume"].sum()),
-            }
-        )
-    weekly = pd.DataFrame(rows).set_index("Date").sort_index()
-    last_ts = pd.Timestamp(daily.index[-1])
-    # Mon(0)..Thu(3) means the trading week is still in progress unless Friday was a holiday;
-    # flagging Mon..Thu transparently informs visual review that the last Weekly bar is in-progress.
+    weekly = pd.DataFrame(
+        {"Open": w_open, "High": w_high, "Low": w_low, "Close": w_close, "Volume": w_vol},
+        index=pd.DatetimeIndex(w_dates, name="Date"),
+    )
+    last_ts = pd.Timestamp(dates[-1])
     is_partial = last_ts.weekday() < 4
     return weekly, is_partial
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -1625,19 +1626,26 @@ PATTERN_SPECS: tuple[PatternSpec, ...] = (
 PATTERN_SPEC_BY_CODE: dict[str, PatternSpec] = {spec.code: spec for spec in PATTERN_SPECS}
 
 
-def _load_brooks_examples(repo_root: Path) -> list[dict[str, Any]]:
-    registry_path = repo_root / "knowledge" / "brooks_visual_examples.json"
+@lru_cache(maxsize=8)
+def _load_brooks_examples_cached(registry_path_str: str) -> tuple[dict[str, Any], ...]:
+    registry_path = Path(registry_path_str)
     if not registry_path.is_file():
-        return []
+        return ()
     try:
         from scripts.pa_visual_examples import load_registry
 
-        return load_registry(registry_path)
+        return tuple(load_registry(registry_path))
     except Exception:
         import json
 
         data = json.loads(registry_path.read_text(encoding="utf-8"))
-        return data.get("entries", data) if isinstance(data, dict) else list(data)
+        items = data.get("entries", data) if isinstance(data, dict) else list(data)
+        return tuple(items)
+
+
+def _load_brooks_examples(repo_root: Path) -> list[dict[str, Any]]:
+    registry_path = (repo_root / "knowledge" / "brooks_visual_examples.json").resolve()
+    return list(_load_brooks_examples_cached(str(registry_path)))
 
 
 def match_brooks_examples(

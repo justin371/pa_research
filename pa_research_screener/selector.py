@@ -15,6 +15,7 @@ from pa_research_screener.models import (
     ScreenedCandidate,
     VisionReview,
 )
+from pa_research_screener.multi_timeframe import WeeklyContext, evaluate_mtf_alignment
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class SelectionConfig:
     min_space_r: float = 1.0
     min_confidence: float = 0.45
     enforce_hl_ema_gate: bool = True
+    block_counter_weekly_mtf: bool = True
     require_two_year_for_actionable: bool = False
     default_rr_target: float = 2.0
     max_hold_bars: int = 15
@@ -55,6 +57,7 @@ def _compute_rank_score(
     review: VisionReview,
     space_r: float | None,
     meta_confluence: str,
+    mtf_alignment: str = "unknown",
 ) -> float:
     score = review.confidence * 0.50
     if space_r is not None and space_r > 0:
@@ -71,6 +74,8 @@ def _compute_rank_score(
         score += 0.06
     elif review.b_leg_class == "deep_but_late_controlled":
         score += 0.02
+    if mtf_alignment == "aligned":
+        score += 0.05
     return round(min(1.0, score), 4)
 
 
@@ -109,6 +114,13 @@ def select_candidates(
         reasons: list[str] = []
         decision = "actionable"
 
+        weekly_obj = (
+            WeeklyContext.from_dict(quant.weekly_context)
+            if isinstance(quant.weekly_context, Mapping)
+            else None
+        )
+        review_mtf_alignment, _ = evaluate_mtf_alignment(weekly_obj, review.direction)
+
         # 1. Hard rejections (no valid pattern/direction or prefilter failure)
         if not quant.prefilter_passed:
             decision = "rejected"
@@ -135,7 +147,11 @@ def select_candidates(
                 decision = "observation_only"
                 reasons.append(f"confidence_below_min:{review.confidence:.2f}<{cfg.min_confidence:.2f}")
 
-        # 3. Hard pre-entry space gate (>= 1R to first independent obstacle)
+        # 3. Hard trade-veto gates (counter-Weekly MTF & >= 1R pre-entry space)
+        if decision == "actionable" and cfg.block_counter_weekly_mtf and review_mtf_alignment == "counter":
+            decision = "valid_no_trade"
+            w_bias = weekly_obj.weekly_bias if weekly_obj is not None else "unknown"
+            reasons.append(f"counter_weekly_trend:weekly={w_bias},daily={review.direction}")
         if decision == "actionable" and geom is not None:
             if geom.pre_entry_space_R < cfg.min_space_r:
                 decision = "valid_no_trade"
@@ -151,6 +167,7 @@ def select_candidates(
             review,
             geom.pre_entry_space_R if geom is not None else None,
             geom.meta_confluence if geom is not None else "absent",
+            mtf_alignment=review_mtf_alignment,
         )
         evaluated.append(
             ScreenedCandidate(

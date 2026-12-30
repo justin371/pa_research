@@ -11,6 +11,10 @@ import unittest
 import numpy as np
 import pandas as pd
 
+from pa_research_screener.benchmark import (
+    BenchmarkConfig,
+    run_rolling_blind_benchmark,
+)
 from pa_research_screener.cache_store import (
     get_cache_stats,
     get_latest_bar_dates,
@@ -1156,6 +1160,132 @@ class PaResearchScreenerTests(unittest.TestCase):
         self.assertIsNotNone(vcp_snap.weekly_context)
         self.assertEqual(vcp_snap.weekly_context["weekly_bias"], "bullish")
         self.assertEqual(vcp_snap.mtf_alignment, "aligned")
+
+    def test_p2_rolling_blind_benchmark_zero_lookahead_and_cli(self):
+        universe = load_ohlcv_universe(REAL_PRICES_CSV)
+        cfg = BenchmarkConfig(
+            step_bars=20,
+            min_history_bars=80,
+            min_future_bars=16,
+            max_dates=8,
+            max_phase=2,
+            min_avg_20d_dollar_volume_usd=1_000_000.0,
+            top_k_per_date=5,
+            cooldown_bars=10,
+        )
+        out_a = run_rolling_blind_benchmark(universe, repo_root=REPO_ROOT, config=cfg)
+        self.assertGreater(out_a["summary"]["benchmark_scope"]["cutoff_date_count"], 0)
+        self.assertGreater(len(out_a["contracts"]), 0)
+        # Strict provenance: AI/heuristic benchmark never produces human_chart_review.
+        for c in out_a["contracts"]:
+            self.assertNotEqual(c.label_source, "human_chart_review")
+
+        # Strict zero-lookahead: mutating all bars strictly AFTER last cutoff date cannot alter
+        # any pre-entry frozen contract!
+        last_cutoff = pd.Timestamp(out_a["summary"]["benchmark_scope"]["last_cutoff_date"])
+        mutated_univ = {}
+        for sym, df in universe.items():
+            copy = df.copy()
+            mask = copy.index > last_cutoff
+            if mask.any():
+                copy.loc[mask, ["Open", "High", "Low", "Close"]] *= 3.0
+            mutated_univ[sym] = copy
+        out_b = run_rolling_blind_benchmark(mutated_univ, repo_root=REPO_ROOT, config=cfg)
+        self.assertEqual(
+            [c.to_dict() for c in out_a["contracts"]],
+            [c.to_dict() for c in out_b["contracts"]],
+        )
+
+        # CLI benchmark end-to-end exports all 4 calibration artifacts cleanly.
+        with TemporaryDirectory() as tmp:
+            bm_dir = Path(tmp) / "bm_out"
+            rc = pa_screener.main(
+                [
+                    "benchmark",
+                    "--prices",
+                    str(REAL_PRICES_CSV),
+                    "--output-dir",
+                    str(bm_dir),
+                    "--step-bars",
+                    "25",
+                    "--max-dates",
+                    "6",
+                    "--min-dollar-volume",
+                    "1000000",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            for fname in (
+                "benchmark_contracts.csv",
+                "benchmark_results.csv",
+                "benchmark_summary.json",
+                "benchmark_report.md",
+            ):
+                self.assertTrue((bm_dir / fname).is_file(), f"missing {fname}")
+            summary = json.loads((bm_dir / "benchmark_summary.json").read_text(encoding="utf-8"))
+            self.assertIn("by_mtf_alignment", summary)
+            self.assertIn("by_confidence_bucket", summary)
+            self.assertIn("trap_diagnostics", summary)
+            self.assertIn("pattern_leaderboard", summary)
+            self.assertEqual(len(summary["results_file_sha256"]), 64)
+
+    def test_p2_counter_weekly_mtf_gate_blocks_and_opt_out(self):
+        # 120-bar strong bullish uptrend -> Weekly bias is decisively bullish.
+        closes = [100.0 + i * 0.6 for i in range(120)]
+        bars = _make_bars(closes, start="2025-01-02", volume=6_000_000.0)
+        as_of = pd.Timestamp(bars.index[-1]).strftime("%Y-%m-%d")
+        snap = analyze_symbol_as_of(
+            "MTF_GATE",
+            bars,
+            as_of,
+            repo_root=REPO_ROOT,
+            config=PrefilterConfig(min_bars=60, include_weekly_context=True),
+        )
+        assert snap is not None
+        assert snap.weekly_context is not None
+        self.assertEqual(snap.weekly_context["weekly_bias"], "bullish")
+
+        # Counter-trend Daily SHORT against bullish Weekly must be gated to valid_no_trade by default.
+        counter_rev = VisionReview(
+            symbol="MTF_GATE",
+            as_of_date=as_of,
+            label_source="ai_visual_review",
+            reviewer_id="test_ai_v1",
+            chart_sha256="a" * 64,
+            market_cycle="broad_bull_channel",
+            direction="short",
+            primary_pattern="H3_L3",
+            internal_label="L3",
+            order_branch="stop_confirmation",
+            signal_bar_offset=0,
+            stop_zone_hint=float(bars["High"].iloc[-1]) + 0.5,
+            obstacle_zone_hint=float(bars["Low"].iloc[-1]) - 10.0,
+            confidence=0.80,
+            visual_evidence="Counter-trend wedge test against strong bullish Weekly trend.",
+            competing_hypothesis="Weekly bull trend likely resumes and traps shorts.",
+            invalidation_condition="Break above signal bar high invalidates short.",
+        )
+        sel_blocked, eval_blocked = select_candidates(
+            {"MTF_GATE": bars},
+            {"MTF_GATE": snap},
+            [counter_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_weekly_mtf=True),
+        )
+        self.assertEqual(len(sel_blocked), 0)
+        self.assertEqual(eval_blocked[0].decision, "valid_no_trade")
+        self.assertTrue(
+            any(r.startswith("counter_weekly_trend:") for r in eval_blocked[0].decision_reasons)
+        )
+
+        # Opting out via block_counter_weekly_mtf=False allows it cleanly.
+        sel_allowed, eval_allowed = select_candidates(
+            {"MTF_GATE": bars},
+            {"MTF_GATE": snap},
+            [counter_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_weekly_mtf=False),
+        )
+        self.assertEqual(len(sel_allowed), 1)
+        self.assertEqual(eval_allowed[0].decision, "actionable")
 
 
 if __name__ == "__main__":

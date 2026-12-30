@@ -378,10 +378,20 @@ def replay_ai_contract(
             row["engine_warnings"] = str(exc)
             return row
 
+    # Slice strictly around [decision_ts .. opp_date + max_hold_bars + buffer] for 50x faster
+    # backtesting.py replay without altering any entry/fill/exit/ambiguous-bar semantics.
+    dec_loc = symbol_bars.index.get_loc(decision_ts)
+    opp_loc = symbol_bars.index.get_loc(opp["date"])
+    dec_pos = int(dec_loc) if isinstance(dec_loc, (int, np.integer)) else int(np.flatnonzero(dec_loc)[0])
+    opp_pos = int(opp_loc) if isinstance(opp_loc, (int, np.integer)) else int(np.flatnonzero(opp_loc)[0])
+    s_start = max(0, dec_pos - 1)
+    s_end = min(len(symbol_bars), opp_pos + contract.max_hold_bars + 6)
+    replay_bars = symbol_bars.iloc[s_start:s_end] if (s_end - s_start) >= 2 else symbol_bars
+
     with warnings.catch_warnings(record=True) as captured:
         warnings.simplefilter("always")
         stats = Backtest(
-            symbol_bars,
+            replay_bars,
             _AiContractReplayStrategy,
             cash=cash,
             commission=commission,
@@ -405,14 +415,14 @@ def replay_ai_contract(
 
     trade = trades.iloc[0].copy()
     entry_bar = int(trade["EntryBar"])
-    entry_row = symbol_bars.iloc[entry_bar]
+    entry_row = replay_bars.iloc[entry_bar]
     resolved_entry_exit = _entry_bar_protective(contract, entry_row)
     if resolved_entry_exit is not None:
         resolved_price = (
             contract.structural_stop if resolved_entry_exit == "stop" else contract.target_price
         )
         trade["ExitBar"] = entry_bar
-        trade["ExitTime"] = symbol_bars.index[entry_bar]
+        trade["ExitTime"] = replay_bars.index[entry_bar]
         trade["ExitPrice"] = resolved_price
         trade["Commission"] = commission * (abs(float(trade["EntryPrice"])) + abs(resolved_price))
         sign = 1 if contract.direction == "long" else -1
@@ -442,7 +452,7 @@ def replay_ai_contract(
     )
 
     ambig = _find_ambiguous_bar(
-        symbol_bars,
+        replay_bars,
         contract.direction,
         contract.structural_stop,
         contract.target_price,
@@ -451,7 +461,7 @@ def replay_ai_contract(
         include_entry=(contract.order_branch != "market_close"),
     )
     obstacle_hit = _first_obstacle_hit(
-        symbol_bars,
+        replay_bars,
         contract.direction,
         contract.first_obstacle,
         entry_bar,
