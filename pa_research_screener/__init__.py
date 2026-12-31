@@ -70,7 +70,13 @@ from pa_research_screener.replay_adapter import (
     replay_ai_contracts,
 )
 from pa_research_screener.reporter import export_selection_bundle
-from pa_research_screener.selector import SelectionConfig, select_candidates
+from pa_research_screener.selector import (
+    STRATEGY_PROFILES,
+    SelectionConfig,
+    StrategyProfile,
+    resolve_strategy_profile,
+    select_candidates,
+)
 from pa_research_screener.universe import (
     ALL_CONTEXT_ETFS,
     DEFAULT_US_LIQUID_UNIVERSE,
@@ -121,9 +127,11 @@ __all__ = [
     "QuantSnapshot",
     "SCREENER_VERSION",
     "SECTOR_ETFS",
+    "STRATEGY_PROFILES",
     "ScreenedCandidate",
     "SelectionConfig",
     "SnappedGeometry",
+    "StrategyProfile",
     "VISION_REVIEW_SCHEMA",
     "VisionReview",
     "WEB_REVIEW_SCHEMA",
@@ -170,6 +178,7 @@ __all__ = [
     "replay_contract_in_nautilus",
     "resample_daily_to_weekly_causal",
     "resolve_as_of_date",
+    "resolve_strategy_profile",
     "run_heuristic_baseline_reviewer",
     "run_nautilus_portfolio_backtest",
     "run_prefilter",
