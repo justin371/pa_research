@@ -27,6 +27,12 @@ from pa_research_screener.benchmark import (  # noqa: E402
     export_benchmark_bundle,
     run_rolling_blind_benchmark,
 )
+from pa_research_screener.nautilus_verifier import (  # noqa: E402
+    NautilusPortfolioConfig,
+    export_nautilus_verification_bundle,
+    run_nautilus_portfolio_backtest,
+    verify_contracts_with_nautilus,
+)
 from pa_research_screener.chart_renderer import render_review_chart  # noqa: E402
 from pa_research_screener.data_loader import (  # noqa: E402
     load_metadata_csv,
@@ -917,6 +923,103 @@ def _run_benchmark(args: argparse.Namespace) -> dict:
     return {"artifacts": artifacts, "summary": summary}
 
 
+def _run_nautilus_verify(args: argparse.Namespace) -> dict:
+    """Run independent NautilusTrader cross-engine parity audit and multi-stock portfolio backtest."""
+    symbols = _parse_csv_list(args.symbols)
+    if args.prices:
+        universe = load_ohlcv_universe(args.prices, symbols=symbols)
+    else:
+        universe = load_universe_from_cache(Path(args.cache_db).expanduser(), symbols=symbols)
+    if not universe:
+        raise SystemExit("No OHLCV bars loaded for nautilus-verify.")
+
+    bt_results = None
+    if args.contracts:
+        contracts = load_ai_replay_contracts(args.contracts)
+        if args.baseline_results and Path(args.baseline_results).is_file():
+            import pandas as pd  # noqa: PLC0415
+            bt_results = pd.read_csv(args.baseline_results).to_dict(orient="records")
+    else:
+        metadata = load_metadata_csv(args.metadata) if args.metadata else {}
+        patterns = _parse_csv_list(args.patterns)
+        bm_cfg = BenchmarkConfig(
+            step_bars=args.step_bars,
+            min_history_bars=args.min_history_bars,
+            min_future_bars=args.min_future_bars,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            max_dates=args.max_dates,
+            max_phase=args.max_phase,
+            enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+            min_avg_20d_dollar_volume_usd=args.min_dollar_volume,
+            top_k_per_date=args.top_k,
+            min_space_r=args.min_space_r,
+            min_confidence=args.min_confidence,
+            enforce_hl_ema_gate=not args.no_hl_ema_gate,
+            block_counter_weekly_mtf=not args.allow_counter_weekly,
+            require_two_year_for_actionable=args.strict_2y,
+            default_rr_target=args.rr_target,
+            max_hold_bars=args.max_hold_bars,
+            gap_policy=args.gap_policy,
+            cooldown_bars=args.cooldown_bars,
+            mtf_filter=args.mtf_filter,
+        )
+        bm_out = run_rolling_blind_benchmark(
+            universe,
+            repo_root=REPO_ROOT,
+            metadata_by_symbol=metadata,
+            config=bm_cfg,
+        )
+        contracts = bm_out["contracts"]
+        bt_results = bm_out["results"]
+
+    parity_out = None
+    if not args.skip_parity:
+        parity_out = verify_contracts_with_nautilus(
+            contracts,
+            universe,
+            backtesting_results=bt_results,
+            commission=args.parity_commission,
+            respect_gap_skip=not args.allow_gap_fill,
+        )
+
+    port_cfg = NautilusPortfolioConfig(
+        initial_cash=args.initial_cash,
+        risk_per_trade_pct=args.risk_per_trade_pct,
+        max_position_pct=args.max_position_pct,
+        max_open_positions=args.max_open_positions,
+        max_per_sector=args.max_per_sector,
+        allow_short=not args.long_only,
+        commission_bps=args.commission_bps,
+        slippage_bps=args.slippage_bps,
+        entry_expiry_bars=args.entry_expiry_bars,
+        respect_gap_skip=not args.allow_gap_fill,
+        benchmark_symbol=args.benchmark_symbol.upper(),
+        bootstrap_iterations=args.bootstrap_iterations,
+    )
+    portfolio_out = run_nautilus_portfolio_backtest(contracts, universe, config=port_cfg)
+    artifacts = export_nautilus_verification_bundle(
+        args.output_dir,
+        portfolio_output=portfolio_out,
+        parity_output=parity_out,
+    )
+    print(
+        json.dumps(
+            {
+                "stage": "nautilus_verify",
+                "artifacts": artifacts,
+                "parity_summary": parity_out["summary"] if parity_out else None,
+                "portfolio_metrics": portfolio_out["portfolio_metrics"],
+                "trade_summary": portfolio_out["trade_summary"],
+                "bootstrap_monte_carlo": portfolio_out["bootstrap_monte_carlo"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return {"artifacts": artifacts, "parity": parity_out, "portfolio": portfolio_out}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Hybrid Al Brooks Price Action pattern recognizer, stock screener, and AI replay CLI."
@@ -1189,6 +1292,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--spread", type=float, default=0.0)
     p_bm.add_argument("--cash", type=float, default=1_000_000.0)
 
+    # --- nautilus-verify (independent NautilusTrader cross-engine parity & multi-stock portfolio backtest) ---
+    p_nt = sub.add_parser(
+        "nautilus-verify",
+        help="Verify frozen contracts or rolling blind screening in independent NautilusTrader engine",
+    )
+    p_nt.add_argument("--output-dir", required=True, help="Output directory for parity & portfolio reports")
+    p_nt.add_argument("--contracts", default=None, help="Optional pre-generated benchmark_contracts.csv / ai_replay_contracts.csv")
+    p_nt.add_argument("--baseline-results", default=None, help="Optional pre-generated benchmark_results.csv for parity comparison")
+    p_nt.add_argument("--prices", default=None, help="Historical OHLCV CSV/Parquet/SQLite/dir (uses --cache-db if omitted)")
+    p_nt.add_argument("--cache-db", default=str(DEFAULT_CACHE_DB))
+    p_nt.add_argument("--metadata", default=None)
+    p_nt.add_argument("--symbols", default=None)
+    p_nt.add_argument("--patterns", default=None)
+    p_nt.add_argument("--max-phase", type=int, choices=[1, 2], default=2)
+    p_nt.add_argument("--step-bars", type=int, default=5)
+    p_nt.add_argument("--min-history-bars", type=int, default=80)
+    p_nt.add_argument("--min-future-bars", type=int, default=16)
+    p_nt.add_argument("--start-date", default=None)
+    p_nt.add_argument("--end-date", default=None)
+    p_nt.add_argument("--max-dates", type=int, default=None)
+    p_nt.add_argument("--min-dollar-volume", type=float, default=50_000_000.0)
+    p_nt.add_argument("--top-k", type=int, default=5)
+    p_nt.add_argument("--min-space-r", type=float, default=1.0)
+    p_nt.add_argument("--min-confidence", type=float, default=0.45)
+    p_nt.add_argument("--no-hl-ema-gate", action="store_true")
+    p_nt.add_argument("--allow-counter-weekly", action="store_true")
+    p_nt.add_argument("--strict-2y", action="store_true")
+    p_nt.add_argument("--rr-target", type=float, default=2.0)
+    p_nt.add_argument("--max-hold-bars", type=int, default=15)
+    p_nt.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
+    p_nt.add_argument("--cooldown-bars", type=int, default=10)
+    p_nt.add_argument("--mtf-filter", default=None)
+    p_nt.add_argument("--skip-parity", action="store_true", help="Skip per-contract backtesting.py parity audit")
+    p_nt.add_argument("--parity-commission", type=float, default=0.0)
+    p_nt.add_argument("--initial-cash", type=float, default=100_000.0)
+    p_nt.add_argument("--risk-per-trade-pct", type=float, default=0.01)
+    p_nt.add_argument("--max-position-pct", type=float, default=0.20)
+    p_nt.add_argument("--max-open-positions", type=int, default=5)
+    p_nt.add_argument("--max-per-sector", type=int, default=2)
+    p_nt.add_argument("--long-only", action="store_true", help="Restrict portfolio simulation to long setups only")
+    p_nt.add_argument("--commission-bps", type=float, default=2.0)
+    p_nt.add_argument("--slippage-bps", type=float, default=5.0)
+    p_nt.add_argument("--entry-expiry-bars", type=int, default=10)
+    p_nt.add_argument("--allow-gap-fill", action="store_true", help="Allow Nautilus native open fill even when gap_policy=skip")
+    p_nt.add_argument("--benchmark-symbol", default="SPY")
+    p_nt.add_argument("--bootstrap-iterations", type=int, default=2000)
+
     return parser
 
 
@@ -1230,6 +1380,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "benchmark":
         _run_benchmark(args)
+        return 0
+    if args.command == "nautilus-verify":
+        _run_nautilus_verify(args)
         return 0
     if args.command == "run":
         packet_path = _run_prepare(args)

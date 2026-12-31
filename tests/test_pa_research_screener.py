@@ -1392,6 +1392,154 @@ class PaResearchScreenerTests(unittest.TestCase):
             stats = get_cache_stats(db)
             self.assertEqual(stats["symbol_count"], 3)
 
+    def test_nautilus_cross_engine_parity_portfolio_and_cli(self):
+        from pa_research_screener.nautilus_verifier import (
+            NautilusPortfolioConfig,
+            compute_bootstrap_and_monte_carlo,
+            is_nautilus_available,
+            run_nautilus_portfolio_backtest,
+            verify_contracts_with_nautilus,
+        )
+
+        # Pure NumPy Bootstrap & Monte Carlo works regardless of optional Nautilus installation
+        boot = compute_bootstrap_and_monte_carlo(
+            [2.0, -1.0, 2.0, 1.5, -1.0, 2.0, 2.0, -1.0, 1.8, 2.0],
+            [0.02, -0.01, 0.02, 0.015, -0.01, 0.02, 0.02, -0.01, 0.018, 0.02],
+            iterations=500,
+            seed=7,
+        )
+        self.assertEqual(boot["sample_size"], 10)
+        self.assertIsNotNone(boot["mean_R_ci95"])
+        self.assertLess(boot["p_value_mean_R_le_zero"], 0.15)
+        self.assertGreaterEqual(boot["mc_p95_max_dd_pct"], boot["mc_median_max_dd_pct"])
+
+        if not is_nautilus_available():
+            self.skipTest("optional nautilus_trader not installed")
+
+        # 1. Synthetic Long stop_confirmation (hits TP) & Short stop_confirmation (hits SL) parity check
+        dates = pd.bdate_range("2025-01-02", periods=12)
+        long_df = pd.DataFrame(
+            {
+                "Open": [99.0, 99.5, 100.0, 100.5, 101.2, 105.0, 106.0, 106.5, 107.0, 107.5, 108.0, 108.5],
+                "High": [100.0, 100.5, 101.0, 102.0, 106.2, 106.5, 107.0, 107.5, 108.0, 108.5, 109.0, 109.5],
+                "Low": [98.5, 99.0, 99.0, 100.2, 101.0, 104.5, 105.5, 106.0, 106.5, 107.0, 107.5, 108.0],
+                "Close": [99.5, 100.0, 100.5, 101.5, 105.5, 106.0, 106.5, 107.0, 107.5, 108.0, 108.5, 109.0],
+                "Volume": [2_000_000.0] * 12,
+            },
+            index=dates,
+        )
+        short_df = pd.DataFrame(
+            {
+                "Open": [201.0, 200.5, 200.0, 199.5, 198.5, 204.0, 205.0, 205.5, 206.0, 206.5, 207.0, 207.5],
+                "High": [201.5, 201.0, 201.0, 200.0, 203.0, 205.5, 206.0, 206.5, 207.0, 207.5, 208.0, 208.5],
+                "Low": [200.0, 199.5, 199.0, 198.0, 198.0, 203.0, 204.0, 204.5, 205.0, 205.5, 206.0, 206.5],
+                "Close": [200.5, 200.0, 199.5, 198.8, 202.5, 205.0, 205.5, 206.0, 206.5, 207.0, 207.5, 208.0],
+                "Volume": [2_000_000.0] * 12,
+            },
+            index=dates,
+        )
+        dec_date = dates[2].strftime("%Y-%m-%d")
+        c_long = AiReplayContract(
+            sample_id="nt_long_1",
+            symbol="AAPL",
+            decision_date=dec_date,
+            direction="long",
+            primary_pattern="ABC_CONT",
+            internal_label="H2",
+            market_cycle="broad_bull_channel",
+            order_branch="stop_confirmation",
+            entry_trigger=101.05,
+            structural_stop=99.00,
+            first_obstacle=104.50,
+            target_price=105.15,
+            max_hold_bars=8,
+            gap_policy="skip",
+            label_source="algorithmic_heuristic_v1",
+            reviewer_id="test_nt",
+            daily_context_window="short_window_lt_2y",
+            event_context="none",
+            lineage_id="lin_nt_long_1",
+            confidence=0.80,
+        )
+        c_short = AiReplayContract(
+            sample_id="nt_short_1",
+            symbol="MSFT",
+            decision_date=dec_date,
+            direction="short",
+            primary_pattern="ABC_CONT",
+            internal_label="L2",
+            market_cycle="broad_bear_channel",
+            order_branch="stop_confirmation",
+            entry_trigger=198.95,
+            structural_stop=201.50,
+            first_obstacle=194.00,
+            target_price=193.85,
+            max_hold_bars=8,
+            gap_policy="skip",
+            label_source="algorithmic_heuristic_v1",
+            reviewer_id="test_nt",
+            daily_context_window="short_window_lt_2y",
+            event_context="none",
+            lineage_id="lin_nt_short_1",
+            confidence=0.72,
+        )
+        synth_univ = {"AAPL": long_df, "MSFT": short_df, "SPY": long_df}
+        parity = verify_contracts_with_nautilus([c_long, c_short], synth_univ, commission=0.0)
+        ps = parity["summary"]
+        self.assertEqual(ps["fill_agreement_pct"], 100.0)
+        self.assertEqual(ps["exit_reason_agreement_pct"], 100.0)
+        self.assertLessEqual(ps["median_abs_entry_diff_bps"], 1.0)
+        self.assertLessEqual(ps["mean_abs_r_diff"], 0.05)
+
+        # 2. Unified multi-stock portfolio backtest with R-sizing, slot cap, costs & SPY benchmark
+        port = run_nautilus_portfolio_backtest(
+            [c_long, c_short],
+            synth_univ,
+            config=NautilusPortfolioConfig(
+                initial_cash=100_000.0,
+                risk_per_trade_pct=0.01,
+                max_open_positions=5,
+                commission_bps=2.0,
+                slippage_bps=3.0,
+                bootstrap_iterations=200,
+            ),
+        )
+        self.assertEqual(port["trade_summary"]["executed_trades"], 2)
+        self.assertEqual(port["trade_summary"]["wins"], 1)
+        self.assertEqual(port["trade_summary"]["losses"], 1)
+        self.assertGreater(port["trade_summary"]["total_net_pnl_usd"], 0.0)
+        self.assertIsNotNone(port["portfolio_metrics"]["benchmark_total_return_pct"])
+
+        # 3. CLI `nautilus-verify` end-to-end export on REAL_PRICES_CSV
+        with TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "nt_cli"
+            rc = pa_screener.main(
+                [
+                    "nautilus-verify",
+                    "--prices",
+                    str(REAL_PRICES_CSV),
+                    "--output-dir",
+                    str(out_dir),
+                    "--step-bars",
+                    "40",
+                    "--max-dates",
+                    "4",
+                    "--min-dollar-volume",
+                    "1000000",
+                    "--bootstrap-iterations",
+                    "200",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            for fname in (
+                "nautilus_parity_audit.csv",
+                "nautilus_portfolio_positions.csv",
+                "nautilus_portfolio_equity.csv",
+                "nautilus_verification_summary.json",
+                "nautilus_verification_report.md",
+            ):
+                self.assertTrue((out_dir / fname).is_file(), f"missing {fname}")
+
 
 if __name__ == "__main__":
     unittest.main()
