@@ -80,7 +80,7 @@ def load_ohlcv_universe(
     symbols: Iterable[str] | None = None,
     default_symbol: str | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Load local offline OHLCV data from a CSV, Parquet, or directory of files.
+    """Load local offline OHLCV data from a CSV, Parquet, SQLite cache DB, or directory.
 
     Returns a dictionary mapping upper-case Symbol -> Date-indexed DataFrame with
     columns ``Open, High, Low, Close, Volume`` sorted ascending by Date.
@@ -88,6 +88,13 @@ def load_ohlcv_universe(
     path = Path(source).resolve()
     if not path.exists():
         raise FileNotFoundError(f"OHLCV source does not exist: {path}")
+    if path.is_file() and path.suffix.lower() in {".sqlite", ".sqlite3", ".db"}:
+        from pa_research_screener.cache_store import load_universe_from_cache
+
+        return load_universe_from_cache(
+            path,
+            symbols=list(symbols) if symbols is not None else None,
+        )
 
     symbol_filter = (
         {s.strip().upper() for s in symbols if s.strip()} if symbols is not None else None
