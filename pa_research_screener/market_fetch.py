@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import socket
+import threading
 import time
 from typing import Any, Mapping, Sequence
 import urllib.error
@@ -435,6 +436,37 @@ def _build_futu_webapi_headers(
     return headers
 
 
+class _FutuRateLimiter:
+    """Thread-safe pacer & shared cooldown for Futu WebAPI (~60 req/min, HTTP 439/-12009)."""
+
+    def __init__(self, min_interval_sec: float = 0.0) -> None:
+        self._min_interval = max(0.0, float(min_interval_sec))
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                if now >= self._next_allowed:
+                    self._next_allowed = now + self._min_interval
+                    return
+                wait = self._next_allowed - now
+            time.sleep(min(wait, 2.0))
+
+    def penalize(self, wait_sec: float) -> None:
+        with self._lock:
+            target = time.monotonic() + max(0.0, float(wait_sec))
+            if target > self._next_allowed:
+                self._next_allowed = target
+
+
+def _is_futu_rate_limit_http(exc: urllib.error.HTTPError, body: str) -> bool:
+    if exc.code in {429, 439}:
+        return True
+    return "-12009" in body
+
+
 def fetch_symbol_from_futu_webapi(
     symbol: str,
     *,
@@ -448,6 +480,9 @@ def fetch_symbol_from_futu_webapi(
     default_market: str = "US",
     autype: str = "qfq",
     timeout_sec: float = 15.0,
+    rate_limiter: _FutuRateLimiter | None = None,
+    max_rate_limit_retries: int = 3,
+    retry_backoff_sec: float = 16.0,
 ) -> pd.DataFrame:
     """Fetch Daily OHLCV for one symbol from Futu OpenAPI HTTP (`webapi.futunn.com`)."""
     futu_code = normalize_futu_code(symbol, default_market=default_market)
@@ -476,18 +511,49 @@ def fetch_symbol_from_futu_webapi(
         if page_token:
             params["page_token"] = page_token
         query = urllib.parse.urlencode(params)
-        headers = _build_futu_webapi_headers(
-            method="GET",
-            path=req_path,
-            query_string=query,
-            body=b"",
-            access_token=access_token,
-            app_key=app_key,
-            private_key_pem=private_key_pem,
-        )
         url = f"{base_url.rstrip('/')}{req_path}?{query}"
-        raw = _http_get_text(url, timeout_sec=timeout_sec, headers=headers)
-        payload = json.loads(raw)
+
+        payload: dict[str, Any] | None = None
+        for attempt in range(max(0, max_rate_limit_retries) + 1):
+            if rate_limiter is not None:
+                rate_limiter.acquire()
+            headers = _build_futu_webapi_headers(
+                method="GET",
+                path=req_path,
+                query_string=query,
+                body=b"",
+                access_token=access_token,
+                app_key=app_key,
+                private_key_pem=private_key_pem,
+            )
+            try:
+                raw = _http_get_text(url, timeout_sec=timeout_sec, headers=headers)
+                parsed = json.loads(raw)
+                if parsed.get("code") == -12009 and attempt < max_rate_limit_retries:
+                    wait = retry_backoff_sec * (2**attempt)
+                    if rate_limiter is not None:
+                        rate_limiter.penalize(wait)
+                    else:
+                        time.sleep(wait)
+                    continue
+                payload = parsed
+                break
+            except urllib.error.HTTPError as exc:
+                body = ""
+                try:
+                    body = exc.read().decode("utf-8", errors="replace")[:200]
+                except Exception:
+                    pass
+                if _is_futu_rate_limit_http(exc, body) and attempt < max_rate_limit_retries:
+                    wait = retry_backoff_sec * (2**attempt)
+                    if rate_limiter is not None:
+                        rate_limiter.penalize(wait)
+                    else:
+                        time.sleep(wait)
+                    continue
+                raise
+
+        assert payload is not None
         page_df, page_token = parse_futu_webapi_kline_json(payload, canonical)
         if not page_df.empty:
             frames.append(page_df)
@@ -516,6 +582,9 @@ def fetch_universe_from_futu_webapi(
     autype: str = "qfq",
     max_workers: int = 4,
     timeout_sec: float = 15.0,
+    pace_sec: float | None = None,
+    max_rate_limit_retries: int = 3,
+    retry_backoff_sec: float = 16.0,
 ) -> FetchResult:
     """Concurrently fetch read-only Daily OHLCV via Futu OpenAPI REST (`webapi.futunn.com`).
 
@@ -563,6 +632,13 @@ def fetch_universe_from_futu_webapi(
     failed: dict[str, str] = {}
     source_used: dict[str, str] = {}
 
+    effective_pace = (
+        float(pace_sec)
+        if pace_sec is not None
+        else (1.10 if len(ordered) > 45 else 0.15)
+    )
+    limiter = _FutuRateLimiter(min_interval_sec=effective_pace)
+
     # Fail-fast auth/connectivity probe on the first symbol.
     first = ordered[0]
     first_canon = strip_market_prefix(normalize_futu_code(first, default_market=default_market))
@@ -579,6 +655,9 @@ def fetch_universe_from_futu_webapi(
             default_market=default_market,
             autype=autype,
             timeout_sec=timeout_sec,
+            rate_limiter=limiter,
+            max_rate_limit_retries=max_rate_limit_retries,
+            retry_backoff_sec=retry_backoff_sec,
         )
         universe[first_canon] = df0
         succeeded.append(first_canon)
@@ -615,6 +694,9 @@ def fetch_universe_from_futu_webapi(
                     default_market=default_market,
                     autype=autype,
                     timeout_sec=timeout_sec,
+                    rate_limiter=limiter,
+                    max_rate_limit_retries=max_rate_limit_retries,
+                    retry_backoff_sec=retry_backoff_sec,
                 ): strip_market_prefix(normalize_futu_code(sym, default_market=default_market))
                 for sym in remaining
             }

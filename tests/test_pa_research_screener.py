@@ -1287,6 +1287,64 @@ class PaResearchScreenerTests(unittest.TestCase):
         self.assertEqual(len(sel_allowed), 1)
         self.assertEqual(eval_allowed[0].decision, "actionable")
 
+    def test_sqlite_native_data_loader_and_futu_439_retry(self):
+        from io import BytesIO
+        import urllib.error
+        from unittest.mock import patch
+        from pa_research_screener import market_fetch as mf
+
+        bars = _make_bars([100.0 + i * 0.5 for i in range(40)], start="2025-01-02")
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "native.sqlite"
+            upsert_universe_bars(db, {"NVDA": bars, "SPY": bars}, default_source="test")
+            # load_ohlcv_universe natively reads .sqlite files without CSV export!
+            loaded_all = load_ohlcv_universe(db)
+            self.assertEqual(set(loaded_all.keys()), {"NVDA", "SPY"})
+            loaded_one = load_ohlcv_universe(db, symbols=["NVDA"])
+            self.assertEqual(set(loaded_one.keys()), {"NVDA"})
+            self.assertEqual(len(loaded_one["NVDA"]), 40)
+
+        # Verify Futu WebAPI retries cleanly on HTTP 439 (-12009) rate limit.
+        calls = {"n": 0}
+        good_json = json.dumps(
+            {
+                "code": 0,
+                "data": {
+                    "kline_list": [
+                        {
+                            "date": 20261230,
+                            "open": 100.0,
+                            "high": 102.0,
+                            "low": 99.5,
+                            "close": 101.5,
+                            "volume": 5000000,
+                        }
+                    ],
+                    "pagination": {"has_more": False},
+                },
+            }
+        )
+
+        def fake_get(url: str, *, timeout_sec: float = 12.0, headers: dict | None = None) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise urllib.error.HTTPError(
+                    url, 439, "Rate Limited", {}, BytesIO(b'{"code":-12009}')
+                )
+            return good_json
+
+        with patch.object(mf, "_http_get_text", side_effect=fake_get):
+            res = mf.fetch_universe_from_futu_webapi(
+                ["NVDA"],
+                access_token="dummy_tok",
+                end_date="2026-12-30",
+                pace_sec=0.0,
+                max_rate_limit_retries=2,
+                retry_backoff_sec=0.01,
+            )
+        self.assertEqual(res.succeeded, ["NVDA"])
+        self.assertEqual(calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
