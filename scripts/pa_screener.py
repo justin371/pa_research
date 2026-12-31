@@ -49,7 +49,12 @@ from pa_research_screener.replay_adapter import (  # noqa: E402
     replay_ai_contracts,
 )
 from pa_research_screener.reporter import export_selection_bundle  # noqa: E402
-from pa_research_screener.selector import SelectionConfig, select_candidates  # noqa: E402
+from pa_research_screener.selector import (  # noqa: E402
+    STRATEGY_PROFILES,
+    SelectionConfig,
+    resolve_strategy_profile,
+    select_candidates,
+)
 from pa_research_screener.vision_protocol import (  # noqa: E402
     build_vision_packet,
     load_vision_reviews,
@@ -107,8 +112,14 @@ def _parse_csv_list(raw: str | None) -> list[str] | None:
 
 
 def _run_prepare(args: argparse.Namespace) -> Path:
+    profile = resolve_strategy_profile(getattr(args, "strategy_profile", None))
     symbols = _parse_csv_list(args.symbols)
     patterns = _parse_csv_list(args.patterns)
+    enabled_patterns = (
+        tuple(p.upper() for p in patterns)
+        if patterns
+        else profile.enabled_patterns
+    )
     universe = load_ohlcv_universe(args.prices, symbols=symbols)
     as_of_ts = resolve_as_of_date(universe, args.as_of_date)
     as_of_str = as_of_ts.strftime("%Y-%m-%d")
@@ -122,7 +133,7 @@ def _run_prepare(args: argparse.Namespace) -> Path:
         exclude_earnings_3_sessions=not args.allow_earnings,
         require_pattern_hint=args.require_hint,
         max_candidates=args.max_candidates,
-        enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        enabled_patterns=enabled_patterns,
         max_phase=args.max_phase,
     )
     passed, all_snaps = run_prefilter(
@@ -285,15 +296,19 @@ def _run_select(args: argparse.Namespace) -> dict:
         snaps_by_symbol[snap.symbol] = snap
         chart_paths[snap.symbol] = str(item.get("chart_path", ""))
 
+    profile = resolve_strategy_profile(getattr(args, "strategy_profile", None))
+    rr_target = args.rr_target if args.rr_target is not None else profile.default_rr_target
+    max_hold_bars = args.max_hold_bars if args.max_hold_bars is not None else profile.max_hold_bars
     cfg = SelectionConfig(
         top_k=args.top_k,
         min_space_r=args.min_space_r,
         min_confidence=args.min_confidence,
         enforce_hl_ema_gate=not args.no_hl_ema_gate,
-        block_counter_weekly_mtf=not args.allow_counter_weekly,
+        block_counter_weekly_mtf=profile.block_counter_weekly_mtf and (not args.allow_counter_weekly),
+        block_counter_market_regime=profile.block_counter_market_regime and (not args.allow_counter_market),
         require_two_year_for_actionable=args.strict_2y,
-        default_rr_target=args.rr_target,
-        max_hold_bars=args.max_hold_bars,
+        default_rr_target=rr_target,
+        max_hold_bars=max_hold_bars,
         default_gap_policy=args.gap_policy,
     )
     selected, all_evaluated = select_candidates(
@@ -729,7 +744,13 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
     merged_meta = {**cached_meta, **csv_meta}
     enriched_meta = enrich_metadata_with_context(list(scan_universe.keys()), merged_meta, context_full)
 
+    profile = resolve_strategy_profile(getattr(args, "strategy_profile", None))
     patterns = _parse_csv_list(args.patterns)
+    enabled_patterns = (
+        tuple(p.upper() for p in patterns)
+        if patterns
+        else profile.enabled_patterns
+    )
     cfg = PrefilterConfig(
         min_bars=args.min_bars,
         require_two_year_context=args.strict_2y,
@@ -737,7 +758,7 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
         exclude_earnings_3_sessions=not args.allow_earnings,
         require_pattern_hint=not args.include_no_hint,
         max_candidates=args.max_candidates,
-        enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        enabled_patterns=enabled_patterns,
         max_phase=args.max_phase,
     )
     passed, all_snaps = run_prefilter(
@@ -872,8 +893,16 @@ def _run_benchmark(args: argparse.Namespace) -> dict:
     if not universe:
         raise SystemExit("No OHLCV bars loaded for benchmark.")
 
+    profile = resolve_strategy_profile(getattr(args, "strategy_profile", None))
     metadata = load_metadata_csv(args.metadata) if args.metadata else {}
     patterns = _parse_csv_list(args.patterns)
+    enabled_patterns = (
+        tuple(p.upper() for p in patterns)
+        if patterns
+        else profile.enabled_patterns
+    )
+    rr_target = args.rr_target if args.rr_target is not None else profile.default_rr_target
+    max_hold_bars = args.max_hold_bars if args.max_hold_bars is not None else profile.max_hold_bars
     cfg = BenchmarkConfig(
         step_bars=args.step_bars,
         min_history_bars=args.min_history_bars,
@@ -882,16 +911,17 @@ def _run_benchmark(args: argparse.Namespace) -> dict:
         end_date=args.end_date,
         max_dates=args.max_dates,
         max_phase=args.max_phase,
-        enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+        enabled_patterns=enabled_patterns,
         min_avg_20d_dollar_volume_usd=args.min_dollar_volume,
         top_k_per_date=args.top_k,
         min_space_r=args.min_space_r,
         min_confidence=args.min_confidence,
         enforce_hl_ema_gate=not args.no_hl_ema_gate,
-        block_counter_weekly_mtf=not args.allow_counter_weekly,
+        block_counter_weekly_mtf=profile.block_counter_weekly_mtf and (not args.allow_counter_weekly),
+        block_counter_market_regime=profile.block_counter_market_regime and (not args.allow_counter_market),
         require_two_year_for_actionable=args.strict_2y,
-        default_rr_target=args.rr_target,
-        max_hold_bars=args.max_hold_bars,
+        default_rr_target=rr_target,
+        max_hold_bars=max_hold_bars,
         gap_policy=args.gap_policy,
         cooldown_bars=args.cooldown_bars,
         mtf_filter=args.mtf_filter,
@@ -933,6 +963,18 @@ def _run_nautilus_verify(args: argparse.Namespace) -> dict:
     if not universe:
         raise SystemExit("No OHLCV bars loaded for nautilus-verify.")
 
+    profile = resolve_strategy_profile(getattr(args, "strategy_profile", None))
+    rr_target = args.rr_target if args.rr_target is not None else profile.default_rr_target
+    max_hold_bars = args.max_hold_bars if args.max_hold_bars is not None else profile.max_hold_bars
+    entry_expiry_bars = (
+        args.entry_expiry_bars if args.entry_expiry_bars is not None else profile.entry_expiry_bars
+    )
+    risk_per_trade_pct = (
+        args.risk_per_trade_pct if args.risk_per_trade_pct is not None else profile.risk_per_trade_pct
+    )
+    max_open_positions = (
+        args.max_open_positions if args.max_open_positions is not None else profile.max_open_positions
+    )
     bt_results = None
     if args.contracts:
         contracts = load_ai_replay_contracts(args.contracts)
@@ -942,6 +984,11 @@ def _run_nautilus_verify(args: argparse.Namespace) -> dict:
     else:
         metadata = load_metadata_csv(args.metadata) if args.metadata else {}
         patterns = _parse_csv_list(args.patterns)
+        enabled_patterns = (
+            tuple(p.upper() for p in patterns)
+            if patterns
+            else profile.enabled_patterns
+        )
         bm_cfg = BenchmarkConfig(
             step_bars=args.step_bars,
             min_history_bars=args.min_history_bars,
@@ -950,16 +997,17 @@ def _run_nautilus_verify(args: argparse.Namespace) -> dict:
             end_date=args.end_date,
             max_dates=args.max_dates,
             max_phase=args.max_phase,
-            enabled_patterns=tuple(p.upper() for p in patterns) if patterns else None,
+            enabled_patterns=enabled_patterns,
             min_avg_20d_dollar_volume_usd=args.min_dollar_volume,
             top_k_per_date=args.top_k,
             min_space_r=args.min_space_r,
             min_confidence=args.min_confidence,
             enforce_hl_ema_gate=not args.no_hl_ema_gate,
-            block_counter_weekly_mtf=not args.allow_counter_weekly,
+            block_counter_weekly_mtf=profile.block_counter_weekly_mtf and (not args.allow_counter_weekly),
+            block_counter_market_regime=profile.block_counter_market_regime and (not args.allow_counter_market),
             require_two_year_for_actionable=args.strict_2y,
-            default_rr_target=args.rr_target,
-            max_hold_bars=args.max_hold_bars,
+            default_rr_target=rr_target,
+            max_hold_bars=max_hold_bars,
             gap_policy=args.gap_policy,
             cooldown_bars=args.cooldown_bars,
             mtf_filter=args.mtf_filter,
@@ -985,14 +1033,14 @@ def _run_nautilus_verify(args: argparse.Namespace) -> dict:
 
     port_cfg = NautilusPortfolioConfig(
         initial_cash=args.initial_cash,
-        risk_per_trade_pct=args.risk_per_trade_pct,
+        risk_per_trade_pct=risk_per_trade_pct,
         max_position_pct=args.max_position_pct,
-        max_open_positions=args.max_open_positions,
+        max_open_positions=max_open_positions,
         max_per_sector=args.max_per_sector,
         allow_short=not args.long_only,
         commission_bps=args.commission_bps,
         slippage_bps=args.slippage_bps,
-        entry_expiry_bars=args.entry_expiry_bars,
+        entry_expiry_bars=entry_expiry_bars,
         respect_gap_skip=not args.allow_gap_fill,
         benchmark_symbol=args.benchmark_symbol.upper(),
         bootstrap_iterations=args.bootstrap_iterations,
@@ -1034,6 +1082,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--metadata", default=None, help="Optional symbol metadata CSV (market cap/earnings)")
     p_prep.add_argument("--symbols", default=None, help="Comma-separated symbol subset")
     p_prep.add_argument("--patterns", default=None, help="Comma-separated enabled pattern codes")
+    p_prep.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_prep.add_argument("--min-bars", type=int, default=60)
     p_prep.add_argument("--min-dollar-volume", type=float, default=50_000_000.0)
     p_prep.add_argument("--strict-2y", action="store_true", help="Fail prefilter if <504 Daily bars")
@@ -1066,11 +1115,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sel.add_argument("--top-k", type=int, default=5)
     p_sel.add_argument("--min-space-r", type=float, default=1.0)
     p_sel.add_argument("--min-confidence", type=float, default=0.45)
+    p_sel.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_sel.add_argument("--no-hl-ema-gate", action="store_true")
     p_sel.add_argument("--allow-counter-weekly", action="store_true", help="Do not gate out counter-Weekly MTF setups")
+    p_sel.add_argument("--allow-counter-market", action="store_true", help="Do not gate out counter-Market Regime setups")
     p_sel.add_argument("--strict-2y", action="store_true")
-    p_sel.add_argument("--rr-target", type=float, default=2.0)
-    p_sel.add_argument("--max-hold-bars", type=int, default=15)
+    p_sel.add_argument("--rr-target", type=float, default=None)
+    p_sel.add_argument("--max-hold-bars", type=int, default=None)
     p_sel.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
     p_sel.add_argument("--no-charts", action="store_true", help="Skip rendering annotated PNG charts")
 
@@ -1109,10 +1160,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--top-k", type=int, default=5)
     p_run.add_argument("--min-space-r", type=float, default=1.0)
     p_run.add_argument("--min-confidence", type=float, default=0.45)
+    p_run.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_run.add_argument("--no-hl-ema-gate", action="store_true")
     p_run.add_argument("--allow-counter-weekly", action="store_true")
-    p_run.add_argument("--rr-target", type=float, default=2.0)
-    p_run.add_argument("--max-hold-bars", type=int, default=15)
+    p_run.add_argument("--allow-counter-market", action="store_true")
+    p_run.add_argument("--rr-target", type=float, default=None)
+    p_run.add_argument("--max-hold-bars", type=int, default=None)
     p_run.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
     p_run.add_argument("--no-charts", action="store_true")
     p_run.add_argument("--with-replay", action="store_true", help="Also run Stage 4 historical replay on selected contracts")
@@ -1235,6 +1288,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ck.add_argument("--preset", choices=["all", "core160", "expanded"], default="all")
     p_ck.add_argument("--metadata", default=None, help="Optional metadata CSV merged on top of cached metadata")
     p_ck.add_argument("--patterns", default=None)
+    p_ck.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_ck.add_argument("--site", choices=["tradingview", "finviz", "stockcharts", "yahoo"], default="tradingview")
     p_ck.add_argument("--min-bars", type=int, default=60)
     p_ck.add_argument("--min-dollar-volume", type=float, default=50_000_000.0)
@@ -1280,11 +1334,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--top-k", type=int, default=5)
     p_bm.add_argument("--min-space-r", type=float, default=1.0)
     p_bm.add_argument("--min-confidence", type=float, default=0.45)
+    p_bm.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_bm.add_argument("--no-hl-ema-gate", action="store_true")
     p_bm.add_argument("--allow-counter-weekly", action="store_true", help="Include counter-Weekly MTF setups in benchmark")
+    p_bm.add_argument("--allow-counter-market", action="store_true", help="Include counter-Market Regime setups in benchmark")
     p_bm.add_argument("--strict-2y", action="store_true")
-    p_bm.add_argument("--rr-target", type=float, default=2.0)
-    p_bm.add_argument("--max-hold-bars", type=int, default=15)
+    p_bm.add_argument("--rr-target", type=float, default=None)
+    p_bm.add_argument("--max-hold-bars", type=int, default=None)
     p_bm.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
     p_bm.add_argument("--cooldown-bars", type=int, default=10)
     p_bm.add_argument("--mtf-filter", default=None, help="Optional Weekly-Daily alignment filter (e.g. aligned)")
@@ -1316,25 +1372,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--top-k", type=int, default=5)
     p_nt.add_argument("--min-space-r", type=float, default=1.0)
     p_nt.add_argument("--min-confidence", type=float, default=0.45)
+    p_nt.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_nt.add_argument("--no-hl-ema-gate", action="store_true")
     p_nt.add_argument("--allow-counter-weekly", action="store_true")
+    p_nt.add_argument("--allow-counter-market", action="store_true")
     p_nt.add_argument("--strict-2y", action="store_true")
-    p_nt.add_argument("--rr-target", type=float, default=2.0)
-    p_nt.add_argument("--max-hold-bars", type=int, default=15)
+    p_nt.add_argument("--rr-target", type=float, default=None)
+    p_nt.add_argument("--max-hold-bars", type=int, default=None)
     p_nt.add_argument("--gap-policy", choices=["skip", "accept_open", "flag_only"], default="skip")
     p_nt.add_argument("--cooldown-bars", type=int, default=10)
     p_nt.add_argument("--mtf-filter", default=None)
     p_nt.add_argument("--skip-parity", action="store_true", help="Skip per-contract backtesting.py parity audit")
     p_nt.add_argument("--parity-commission", type=float, default=0.0)
     p_nt.add_argument("--initial-cash", type=float, default=100_000.0)
-    p_nt.add_argument("--risk-per-trade-pct", type=float, default=0.01)
+    p_nt.add_argument("--risk-per-trade-pct", type=float, default=None)
     p_nt.add_argument("--max-position-pct", type=float, default=0.20)
-    p_nt.add_argument("--max-open-positions", type=int, default=5)
+    p_nt.add_argument("--max-open-positions", type=int, default=None)
     p_nt.add_argument("--max-per-sector", type=int, default=2)
     p_nt.add_argument("--long-only", action="store_true", help="Restrict portfolio simulation to long setups only")
     p_nt.add_argument("--commission-bps", type=float, default=2.0)
     p_nt.add_argument("--slippage-bps", type=float, default=5.0)
-    p_nt.add_argument("--entry-expiry-bars", type=int, default=10)
+    p_nt.add_argument("--entry-expiry-bars", type=int, default=None)
     p_nt.add_argument("--allow-gap-fill", action="store_true", help="Allow Nautilus native open fill even when gap_policy=skip")
     p_nt.add_argument("--benchmark-symbol", default="SPY")
     p_nt.add_argument("--bootstrap-iterations", type=int, default=2000)

@@ -8,6 +8,7 @@ from typing import Mapping, Sequence
 import pandas as pd
 
 from pa_research_screener.geometry import snap_trade_geometry
+from pa_research_screener.market_context import alignment_for_direction
 from pa_research_screener.models import (
     AiReplayContract,
     H_L_LABELS,
@@ -19,6 +20,81 @@ from pa_research_screener.multi_timeframe import WeeklyContext, evaluate_mtf_ali
 
 
 @dataclass(frozen=True)
+class StrategyProfile:
+    """Empirically calibrated strategy preset combining pattern scope, gates, and exits."""
+
+    name: str
+    description: str
+    enabled_patterns: tuple[str, ...] | None = None
+    default_rr_target: float = 2.0
+    max_hold_bars: int = 15
+    entry_expiry_bars: int = 10
+    block_counter_weekly_mtf: bool = True
+    block_counter_market_regime: bool = True
+    risk_per_trade_pct: float = 0.01
+    max_open_positions: int = 5
+    max_per_sector: int = 2
+
+
+STRATEGY_PROFILES: dict[str, StrategyProfile] = {
+    "default": StrategyProfile(
+        name="default",
+        description="General multi-pattern Al Brooks screening with Weekly MTF & Macro Regime hard gates.",
+        enabled_patterns=None,
+        default_rr_target=2.0,
+        max_hold_bars=15,
+        entry_expiry_bars=10,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.01,
+        max_open_positions=5,
+        max_per_sector=2,
+    ),
+    "bop_swing": StrategyProfile(
+        name="bop_swing",
+        description=(
+            "NautilusTrader-validated Breakout Pullback (BOP) swing profile: "
+            "Macro Regime + Weekly MTF gates, 2.5R target, 25-bar hold, 3-bar entry expiry, 1.0% risk / 5 max slots."
+        ),
+        enabled_patterns=("BOP",),
+        default_rr_target=2.5,
+        max_hold_bars=25,
+        entry_expiry_bars=3,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.01,
+        max_open_positions=5,
+        max_per_sector=2,
+    ),
+    "bop_swing_growth": StrategyProfile(
+        name="bop_swing_growth",
+        description=(
+            "Higher-sizing BOP swing profile (1.5% risk / 6 max slots) with identical "
+            "Macro Regime + Weekly MTF gates, 2.5R target, 25-bar hold, and 3-bar entry expiry."
+        ),
+        enabled_patterns=("BOP",),
+        default_rr_target=2.5,
+        max_hold_bars=25,
+        entry_expiry_bars=3,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.015,
+        max_open_positions=6,
+        max_per_sector=2,
+    ),
+}
+
+
+def resolve_strategy_profile(name: str | None) -> StrategyProfile:
+    """Look up a registered StrategyProfile by name (defaults to 'default')."""
+    key = (name or "default").strip().lower()
+    if key not in STRATEGY_PROFILES:
+        valid = ", ".join(sorted(STRATEGY_PROFILES.keys()))
+        raise ValueError(f"Unknown strategy profile {name!r}; expected one of: {valid}")
+    return STRATEGY_PROFILES[key]
+
+
+@dataclass(frozen=True)
 class SelectionConfig:
     """Configurable Stage 3 stock selection gates and ranking parameters."""
 
@@ -27,6 +103,7 @@ class SelectionConfig:
     min_confidence: float = 0.45
     enforce_hl_ema_gate: bool = True
     block_counter_weekly_mtf: bool = True
+    block_counter_market_regime: bool = True
     require_two_year_for_actionable: bool = False
     default_rr_target: float = 2.0
     max_hold_bars: int = 15
@@ -147,11 +224,17 @@ def select_candidates(
                 decision = "observation_only"
                 reasons.append(f"confidence_below_min:{review.confidence:.2f}<{cfg.min_confidence:.2f}")
 
-        # 3. Hard trade-veto gates (counter-Weekly MTF & >= 1R pre-entry space)
+        # 3. Hard trade-veto gates (counter-Weekly MTF, counter-Market Regime & >= 1R pre-entry space)
         if decision == "actionable" and cfg.block_counter_weekly_mtf and review_mtf_alignment == "counter":
             decision = "valid_no_trade"
             w_bias = weekly_obj.weekly_bias if weekly_obj is not None else "unknown"
             reasons.append(f"counter_weekly_trend:weekly={w_bias},daily={review.direction}")
+        market_alignment = alignment_for_direction(quant.metadata.market_state, review.direction)
+        if decision == "actionable" and cfg.block_counter_market_regime and market_alignment == "counter":
+            decision = "valid_no_trade"
+            reasons.append(
+                f"counter_market_regime:market={quant.metadata.market_state},daily={review.direction}"
+            )
         if decision == "actionable" and geom is not None:
             if geom.pre_entry_space_R < cfg.min_space_r:
                 decision = "valid_no_trade"

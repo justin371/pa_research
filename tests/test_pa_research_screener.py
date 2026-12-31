@@ -1540,6 +1540,123 @@ class PaResearchScreenerTests(unittest.TestCase):
             ):
                 self.assertTrue((out_dir / fname).is_file(), f"missing {fname}")
 
+    def test_counter_market_regime_gate_and_bop_swing_profile(self):
+        from dataclasses import replace
+        from pa_research_screener.models import SymbolMetadata
+        from pa_research_screener.selector import STRATEGY_PROFILES, resolve_strategy_profile
+
+        # 1. Verify calibrated strategy profiles
+        bop_p = resolve_strategy_profile("bop_swing")
+        self.assertEqual(bop_p.enabled_patterns, ("BOP",))
+        self.assertEqual(bop_p.default_rr_target, 2.5)
+        self.assertEqual(bop_p.max_hold_bars, 25)
+        self.assertEqual(bop_p.entry_expiry_bars, 3)
+        self.assertTrue(bop_p.block_counter_weekly_mtf)
+        self.assertTrue(bop_p.block_counter_market_regime)
+        self.assertEqual(bop_p.risk_per_trade_pct, 0.01)
+        self.assertEqual(bop_p.max_open_positions, 5)
+
+        growth_p = resolve_strategy_profile("bop_swing_growth")
+        self.assertEqual(growth_p.risk_per_trade_pct, 0.015)
+        self.assertEqual(growth_p.max_open_positions, 6)
+        self.assertIn("default", STRATEGY_PROFILES)
+        with self.assertRaises(ValueError):
+            resolve_strategy_profile("nonexistent_profile")
+
+        # 2. Verify counter-Market Regime hard gate in select_candidates
+        closes = [100.0 - i * 0.4 for i in range(90)]
+        bars = _make_bars(closes, start="2025-01-02", volume=6_000_000.0)
+        as_of = pd.Timestamp(bars.index[-1]).strftime("%Y-%m-%d")
+        snap = analyze_symbol_as_of(
+            "MKT_GATE",
+            bars,
+            as_of,
+            repo_root=REPO_ROOT,
+            metadata=SymbolMetadata(symbol="MKT_GATE", market_state="bullish"),
+            config=PrefilterConfig(min_bars=60, include_weekly_context=True),
+        )
+        assert snap is not None
+        short_rev = VisionReview(
+            symbol="MKT_GATE",
+            as_of_date=as_of,
+            label_source="ai_visual_review",
+            reviewer_id="test_ai_v1",
+            chart_sha256="b" * 64,
+            market_cycle="broad_bear_channel",
+            direction="short",
+            primary_pattern="BOP",
+            internal_label="none",
+            order_branch="stop_confirmation",
+            signal_bar_offset=0,
+            stop_zone_hint=float(bars["High"].iloc[-1]) + 0.5,
+            obstacle_zone_hint=float(bars["Low"].iloc[-1]) - 10.0,
+            confidence=0.80,
+            visual_evidence="Short BOP test while broad market regime is bullish.",
+            competing_hypothesis="Broad bull market lifts laggards and traps shorts.",
+            invalidation_condition="Break above signal bar high invalidates short.",
+        )
+
+        # Default: bullish market_state blocks short setup
+        sel_blk, eval_blk = select_candidates(
+            {"MKT_GATE": bars},
+            {"MKT_GATE": snap},
+            [short_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_market_regime=True),
+        )
+        self.assertEqual(len(sel_blk), 0)
+        self.assertEqual(eval_blk[0].decision, "valid_no_trade")
+        self.assertTrue(
+            any(r.startswith("counter_market_regime:") for r in eval_blk[0].decision_reasons)
+        )
+
+        # Opt-out allows counter-market short cleanly
+        sel_opt, eval_opt = select_candidates(
+            {"MKT_GATE": bars},
+            {"MKT_GATE": snap},
+            [short_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_market_regime=False),
+        )
+        self.assertEqual(len(sel_opt), 1)
+        self.assertEqual(eval_opt[0].decision, "actionable")
+
+        # Mixed/neutral market_state allows short even when gate is enabled
+        mixed_snap = replace(snap, metadata=replace(snap.metadata, market_state="mixed"))
+        sel_mix, _ = select_candidates(
+            {"MKT_GATE": bars},
+            {"MKT_GATE": mixed_snap},
+            [short_rev],
+            config=SelectionConfig(min_space_r=0.5, block_counter_market_regime=True),
+        )
+        self.assertEqual(len(sel_mix), 1)
+
+        # 3. CLI benchmark --strategy-profile bop_swing end-to-end check
+        with TemporaryDirectory() as tmp:
+            bm_dir = Path(tmp) / "bop_bm"
+            rc = pa_screener.main(
+                [
+                    "benchmark",
+                    "--prices",
+                    str(REAL_PRICES_CSV),
+                    "--output-dir",
+                    str(bm_dir),
+                    "--strategy-profile",
+                    "bop_swing",
+                    "--step-bars",
+                    "40",
+                    "--max-dates",
+                    "6",
+                    "--min-dollar-volume",
+                    "1000000",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary = json.loads((bm_dir / "benchmark_summary.json").read_text(encoding="utf-8"))
+            cfg_out = summary["benchmark_scope"]["config"]
+            self.assertEqual(cfg_out["enabled_patterns"], ["BOP"])
+            self.assertEqual(cfg_out["default_rr_target"], 2.5)
+            self.assertEqual(cfg_out["max_hold_bars"], 25)
+            self.assertTrue(cfg_out["block_counter_market_regime"])
+
 
 if __name__ == "__main__":
     unittest.main()
