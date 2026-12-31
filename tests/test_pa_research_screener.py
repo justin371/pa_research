@@ -1345,6 +1345,53 @@ class PaResearchScreenerTests(unittest.TestCase):
         self.assertEqual(res.succeeded, ["NVDA"])
         self.assertEqual(calls["n"], 2)
 
+    def test_cache_sync_max_fresh_and_skip_up_to_date(self):
+        from unittest.mock import patch
+        from pa_research_screener.market_fetch import FetchResult
+
+        bars = _make_bars([100.0 + i * 0.5 for i in range(40)], start="2025-01-02")
+        latest_str = pd.Timestamp(bars.index[-1]).strftime("%Y-%m-%d")
+        fetched_batches: list[list[str]] = []
+
+        def fake_fetch(symbols, **kwargs):
+            batch = list(symbols)
+            fetched_batches.append(batch)
+            return FetchResult(
+                universe={s: bars for s in batch},
+                succeeded=batch,
+                failed={},
+                source_used={s: "tiingo_daily_v1" for s in batch},
+                fetched_at="2026-12-31T00:00:00Z",
+            )
+
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "batch_sync.sqlite"
+            # Seed AAPL already up-to-date through latest_str.
+            upsert_universe_bars(db, {"AAPL": bars}, default_source="seed")
+
+            with patch.object(pa_screener, "fetch_universe_daily_ohlcv", side_effect=fake_fetch):
+                rc = pa_screener.main(
+                    [
+                        "cache-sync",
+                        "--cache-db",
+                        str(db),
+                        "--source",
+                        "tiingo",
+                        "--symbols",
+                        "AAPL,MSFT,NVDA,AMZN,META",
+                        "--no-benchmarks",
+                        "--as-of-date",
+                        latest_str,
+                        "--max-fresh",
+                        "2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            # AAPL is already >= latest_str so skipped; only 2 fresh symbols (MSFT, NVDA) fetched!
+            self.assertEqual(fetched_batches, [["MSFT", "NVDA"]])
+            stats = get_cache_stats(db)
+            self.assertEqual(stats["symbol_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
