@@ -589,8 +589,23 @@ def _run_cache_sync(args: argparse.Namespace) -> dict:
             include_benchmarks=not args.no_benchmarks,
         )
         latest_dates = {} if args.full_refresh else get_latest_bar_dates(db_path, symbols)
-        fresh_syms = [s for s in symbols if s not in latest_dates]
-        inc_syms = [s for s in symbols if s in latest_dates]
+        all_fresh_syms = [s for s in symbols if s not in latest_dates]
+        if args.max_fresh is not None and args.max_fresh >= 0:
+            fresh_syms = all_fresh_syms[: args.max_fresh]
+        else:
+            fresh_syms = all_fresh_syms
+        remaining_uncached = len(all_fresh_syms) - len(fresh_syms)
+
+        if args.fresh_only:
+            inc_syms = []
+            skipped_up_to_date = len([s for s in symbols if s in latest_dates])
+        elif args.as_of_date and not args.full_refresh:
+            cutoff_str = date.fromisoformat(args.as_of_date).isoformat()
+            inc_syms = [s for s in symbols if s in latest_dates and latest_dates[s] < cutoff_str]
+            skipped_up_to_date = len([s for s in symbols if s in latest_dates and latest_dates[s] >= cutoff_str])
+        else:
+            inc_syms = [s for s in symbols if s in latest_dates]
+            skipped_up_to_date = 0
 
         total_fetched = 0
         total_failed: dict[str, str] = {}
@@ -644,7 +659,9 @@ def _run_cache_sync(args: argparse.Namespace) -> dict:
                 "mode": "online_incremental" if not args.full_refresh else "online_full",
                 "requested_symbols": len(symbols),
                 "fresh_symbols": len(fresh_syms),
+                "remaining_uncached_symbols": remaining_uncached,
                 "incremental_symbols": len(inc_syms),
+                "skipped_up_to_date": skipped_up_to_date,
                 "fetched_symbols": total_fetched,
                 "failed_symbols": len(total_failed),
                 "rows_upserted": rows_upserted,
@@ -1089,6 +1106,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cs.add_argument("--as-of-date", default=None, help="Upper date cutoff YYYY-MM-DD")
     p_cs.add_argument("--lookback-days", type=int, default=900)
+    p_cs.add_argument("--max-fresh", type=int, default=None, help="Cap uncached symbols fetched per run (e.g. 45 for Tiingo free 50/hr)")
+    p_cs.add_argument("--fresh-only", action="store_true", help="Only fetch uncached fresh symbols; skip incremental updates")
     p_cs.add_argument("--full-refresh", action="store_true", help="Refetch full lookback instead of incremental delta")
     p_cs.add_argument("--fetch-earnings", action="store_true", help="Also sync upcoming Nasdaq public earnings dates")
     p_cs.add_argument("--earnings-days", type=int, default=7)
