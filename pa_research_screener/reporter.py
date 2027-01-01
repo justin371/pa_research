@@ -67,6 +67,10 @@ def _render_markdown_report(
     selected: Sequence[ScreenedCandidate],
     all_evaluated: Sequence[ScreenedCandidate],
     summary_counts: Mapping[str, int],
+    strategy_profile_name: str = "default",
+    risk_per_trade_pct: float = 0.01,
+    account_equity_usd: float = 100_000.0,
+    max_hold_bars: int = 15,
 ) -> str:
     lines: list[str] = [
         f"# Al Brooks PA 日线选股报告（{as_of_date}）",
@@ -76,39 +80,64 @@ def _render_markdown_report(
         "",
         "## 1. 批次摘要",
         "",
-        f"- **截止日期 (`as_of_date`)**：`{as_of_date}`",
+        f"- **截止日期 (`as_of_date`)**：`{as_of_date}` | **策略预设**：`{strategy_profile_name}` | **最大持仓周期**：`{max_hold_bars}` 交易日",
         f"- **评估总数**：`{summary_counts['total_evaluated']}`",
         f"- **入选候选 (`actionable`)**：`{summary_counts['actionable']}`",
         f"- **结构有效但闸门否决 (`valid_no_trade`)**：`{summary_counts['valid_no_trade']}`",
         f"- **仅观察 (`observation_only`)**：`{summary_counts['observation_only']}`",
         f"- **排除 (`rejected`)**：`{summary_counts['rejected']}`",
         "",
-        "## 2. 精选候选总表（Top Actionable）",
+        "## 2. 精选候选总表与风控仓位速查（Top Actionable）",
         "",
     ]
     if not selected:
         lines.append("本次无同时通过全部硬闸门的标的（宁缺毋滥，不凑数）。")
         lines.append("")
     else:
+        risk_budget_usd = account_equity_usd * risk_per_trade_pct
         lines.append(
-            "| Rank | Symbol | Pattern | Label | Dir | Cycle | Order | Entry | Stop | 1st Obstacle | Space (R) | Target | META | Score | Source |"
+            f"> 研究仓位速查基准：假设模拟组合 `${account_equity_usd:,.0f}` × 单笔风险 `{risk_per_trade_pct*100:.1f}%` (`${risk_budget_usd:,.0f}` / 1R，上限单票 `20%` 名义仓位)。"
+        )
+        lines.append("")
+        lines.append(
+            "| Rank | Symbol | Pattern | Dir | Weekly/Macro | Entry | Stop | 1R | +1R Level | Target | Space | Ref Shares | Score | TradingView |"
         )
         lines.append(
-            "| --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |"
+            "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
         )
         for idx, cand in enumerate(selected, start=1):
             g = cand.geometry
-            entry_val = f"{g.entry_trigger:.2f}" if (g and g.entry_trigger is not None) else f"{g.entry_reference:.2f} (close)" if g else "n/a"
+            entry_num = (
+                g.entry_trigger
+                if (g and g.entry_trigger is not None)
+                else g.entry_reference
+                if g
+                else None
+            )
+            entry_val = f"{entry_num:.2f}" if entry_num is not None else "n/a"
             stop_val = f"{g.structural_stop:.2f}" if g else "n/a"
-            obs_val = f"{g.first_obstacle:.2f}" if g else "n/a"
+            r_val = f"{g.risk_per_unit:.2f}" if g else "n/a"
+            if g and entry_num is not None:
+                plus_1r = (
+                    entry_num + g.risk_per_unit
+                    if cand.review.direction == "long"
+                    else max(0.01, entry_num - g.risk_per_unit)
+                )
+                plus_1r_val = f"{plus_1r:.2f}"
+                qty_r = int(risk_budget_usd // max(g.risk_per_unit, 1e-6))
+                qty_cap = int((account_equity_usd * 0.20) // max(entry_num, 1e-6))
+                ref_shares = f"{min(qty_r, qty_cap)}"
+            else:
+                plus_1r_val = "n/a"
+                ref_shares = "n/a"
             space_val = f"{g.pre_entry_space_R:.2f}R" if g else "n/a"
             tgt_val = f"{g.target_price:.2f}" if g else "n/a"
-            meta_val = g.meta_confluence if g else "n/a"
+            wm_val = f"`{cand.quant.mtf_alignment}`/`{cand.quant.metadata.market_state}`"
+            tv_link = f"[Chart](https://www.tradingview.com/chart/?symbol={cand.symbol})"
             lines.append(
-                f"| {idx} | **{cand.symbol}** | `{cand.review.primary_pattern}` | `{cand.review.internal_label}` | "
-                f"`{cand.review.direction}` | `{cand.review.market_cycle}` | `{cand.review.order_branch}` | "
-                f"{entry_val} | {stop_val} | {obs_val} | {space_val} | {tgt_val} | `{meta_val}` | "
-                f"{cand.rank_score:.3f} | `{cand.review.label_source}` |"
+                f"| {idx} | **{cand.symbol}** | `{cand.review.primary_pattern}` ({cand.review.internal_label}) | "
+                f"`{cand.review.direction}` | {wm_val} | {entry_val} | {stop_val} | {r_val} | "
+                f"{plus_1r_val} | {tgt_val} | {space_val} | {ref_shares} | {cand.rank_score:.3f} | {tv_link} |"
             )
         lines.append("")
 
@@ -168,6 +197,9 @@ def export_selection_bundle(
     render_charts: bool = True,
     max_hold_bars: int = 15,
     gap_policy: str = "skip",
+    strategy_profile_name: str = "default",
+    risk_per_trade_pct: float = 0.01,
+    account_equity_usd: float = 100_000.0,
 ) -> dict[str, Any]:
     """Write candidates.json, selection_report.md, annotated PNGs, and ai_replay_contracts.csv."""
     out_root = Path(output_dir).resolve()
@@ -252,6 +284,10 @@ def export_selection_bundle(
             selected=updated_selected,
             all_evaluated=updated_all,
             summary_counts=summary_counts,
+            strategy_profile_name=strategy_profile_name,
+            risk_per_trade_pct=risk_per_trade_pct,
+            account_equity_usd=account_equity_usd,
+            max_hold_bars=max_hold_bars,
         ),
         encoding="utf-8",
     )

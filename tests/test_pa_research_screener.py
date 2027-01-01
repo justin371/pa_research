@@ -1657,6 +1657,272 @@ class PaResearchScreenerTests(unittest.TestCase):
             self.assertEqual(cfg_out["max_hold_bars"], 25)
             self.assertTrue(cfg_out["block_counter_market_regime"])
 
+    def test_web_select_macro_gate_and_strategy_profile_parity(self):
+        from pa_research_screener.web_pipeline import (
+            WebChartReview,
+            WebSelectionConfig,
+            select_web_candidates,
+        )
+
+        rev_bop_short = WebChartReview(
+            symbol="TESTBOP",
+            as_of_date="2026-12-31",
+            source_site="tradingview",
+            chart_url="https://www.tradingview.com/chart/?symbol=TESTBOP",
+            captured_at="2026-12-31T22:00:00Z",
+            label_source="ai_visual_review",
+            reviewer_id="test_web",
+            market_cycle="broad_bear_channel",
+            direction="short",
+            primary_pattern="BOP",
+            internal_label="none",
+            chart_image_paths=["chart.png"],
+            daily_context_window=">=2y",
+            ema20_slope="down",
+            ema50_slope="down",
+            market_state="bullish",
+            weekly_trend="bear",
+            order_branch="stop_confirmation",
+            price_precision="ohlc_legend_exact",
+            entry_price=100.0,
+            structural_stop=105.0,
+            first_obstacle=85.0,
+            first_obstacle_label="prior_swing_low",
+            confidence=0.80,
+            visual_evidence="Clean breakdown pullback.",
+            competing_hypothesis="Broad bull market squeezes shorts.",
+            invalidation_condition="Close above 105.",
+        )
+        rev_abc_long = WebChartReview(
+            symbol="TESTABC",
+            as_of_date="2026-12-31",
+            source_site="tradingview",
+            chart_url="https://www.tradingview.com/chart/?symbol=TESTABC",
+            captured_at="2026-12-31T22:00:00Z",
+            label_source="ai_visual_review",
+            reviewer_id="test_web",
+            market_cycle="strong_bull_trend",
+            direction="long",
+            primary_pattern="ABC_CONT",
+            internal_label="H2",
+            chart_image_paths=["chart2.png"],
+            daily_context_window=">=2y",
+            ema20_slope="up",
+            ema50_slope="up",
+            market_state="bullish",
+            weekly_trend="bull",
+            order_branch="stop_confirmation",
+            price_precision="ohlc_legend_exact",
+            entry_price=100.0,
+            structural_stop=95.0,
+            first_obstacle=115.0,
+            first_obstacle_label="prior_high",
+            confidence=0.80,
+            visual_evidence="Controlled H2 bull pullback.",
+            competing_hypothesis="Deepening range.",
+            invalidation_condition="Break below 95.",
+        )
+
+        # Macro gate blocks short BOP in bullish market; enabled_patterns=("BOP",) rejects ABC_CONT
+        sel, evaluated = select_web_candidates(
+            [rev_bop_short, rev_abc_long],
+            repo_root=REPO_ROOT,
+            config=WebSelectionConfig(
+                enabled_patterns=("BOP",),
+                block_counter_market_regime=True,
+                default_rr_target=2.5,
+            ),
+        )
+        self.assertEqual(len(sel), 0)
+        by_sym = {c.symbol: c for c in evaluated}
+        self.assertEqual(by_sym["TESTBOP"].decision, "valid_no_trade")
+        self.assertTrue(any("counter_market_regime:bullish" in r for r in by_sym["TESTBOP"].decision_reasons))
+        self.assertEqual(by_sym["TESTABC"].decision, "rejected")
+        self.assertTrue(any("pattern_not_in_profile:ABC_CONT" in r for r in by_sym["TESTABC"].decision_reasons))
+
+        # Market override works when review leaves market_state='unknown'
+        sel_all, _ = select_web_candidates(
+            [rev_abc_long],
+            repo_root=REPO_ROOT,
+            config=WebSelectionConfig(block_counter_market_regime=True),
+        )
+        self.assertEqual(len(sel_all), 1)
+        self.assertEqual(sel_all[0].decision, "actionable")
+
+    def test_signal_bar_quality_gates_and_earliest_bar_dates(self):
+        from dataclasses import replace
+        from pa_research_screener.cache_store import get_earliest_bar_dates, upsert_symbol_bars
+        from pa_research_screener.models import VisionReview
+        from pa_research_screener.prefilter import PrefilterConfig, analyze_symbol_as_of
+        from pa_research_screener.selector import SelectionConfig, select_candidates
+
+        bars = _make_bars([100.0 + i * 0.4 for i in range(90)], start="2025-01-02", volume=6_000_000.0)
+        as_of = bars.index[-1].strftime("%Y-%m-%d")
+        snap = analyze_symbol_as_of(
+            "SIGQ",
+            bars,
+            as_of,
+            repo_root=REPO_ROOT,
+            config=PrefilterConfig(min_bars=40, min_avg_20d_dollar_volume_usd=1_000_000.0),
+        )
+        self.assertIsNotNone(snap)
+        self.assertGreaterEqual(snap.signal_body_ratio, 0.0)
+        self.assertLessEqual(snap.signal_body_ratio, 1.0)
+        self.assertGreaterEqual(snap.signal_close_pos, 0.0)
+        self.assertLessEqual(snap.signal_close_pos, 1.0)
+
+        weak_snap = replace(snap, signal_body_ratio=0.12, signal_close_pos=0.35, ema20_distance_atr=3.5)
+        rev = VisionReview(
+            symbol="SIGQ",
+            as_of_date=as_of,
+            label_source="ai_visual_review",
+            reviewer_id="test_ai_v1",
+            chart_sha256="c" * 64,
+            market_cycle="strong_bull_trend",
+            direction="long",
+            primary_pattern="ABC_CONT",
+            internal_label="H2",
+            a_leg_quality="ordinary",
+            b_leg_class="controlled",
+            order_branch="stop_confirmation",
+            signal_bar_offset=0,
+            stop_zone_hint=float(bars["Low"].iloc[-1]) - 0.5,
+            obstacle_zone_hint=float(bars["High"].iloc[-1]) + 15.0,
+            confidence=0.80,
+            visual_evidence="Weak doji signal bar test.",
+            competing_hypothesis="Stalled pullback.",
+            invalidation_condition="Break below pullback low.",
+        )
+        sel, evaluated = select_candidates(
+            {"SIGQ": bars},
+            {"SIGQ": weak_snap},
+            [rev],
+            config=SelectionConfig(
+                min_space_r=0.5,
+                min_signal_body_ratio=0.40,
+                min_signal_close_strength=0.60,
+                max_ema20_extension_atr=2.5,
+                require_strong_a_leg=True,
+                block_counter_weekly_mtf=False,
+                block_counter_market_regime=False,
+            ),
+        )
+        self.assertEqual(len(sel), 0)
+        self.assertEqual(evaluated[0].decision, "observation_only")
+        reasons_joined = " ".join(evaluated[0].decision_reasons)
+        self.assertIn("weak_signal_bar_body", reasons_joined)
+        self.assertIn("weak_signal_bar_close", reasons_joined)
+        self.assertIn("ema20_overextended", reasons_joined)
+        self.assertIn("abc_leg_quality_gate", reasons_joined)
+
+        with TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cache.sqlite"
+            upsert_symbol_bars(db, "SIGQ", bars, source="unit_test")
+            earliest = get_earliest_bar_dates(db, ["SIGQ"])
+            self.assertEqual(earliest["SIGQ"], bars.index[0].strftime("%Y-%m-%d"))
+
+    def test_nautilus_trade_management_walk_forward_and_tearsheet(self):
+        from pa_research_screener.nautilus_verifier import (
+            NautilusPortfolioConfig,
+            export_nautilus_verification_bundle,
+            is_nautilus_available,
+            run_nautilus_portfolio_backtest,
+            run_nautilus_walk_forward,
+        )
+
+        if not is_nautilus_available():
+            self.skipTest("nautilus_trader not installed")
+
+        # Build synthetic 35-bar series: rises to +1.3R, then drops back to entry (tests BE + partial TP)
+        dates = pd.bdate_range("2025-01-02", periods=35)
+        rows = []
+        for i in range(35):
+            if i < 5:
+                o, h, l, c = 98.0, 99.5, 97.5, 99.0
+            elif i == 5:
+                # decision bar: trigger 100, stop 95 (1R = 5), target 112.5 (2.5R)
+                o, h, l, c = 99.0, 99.8, 95.0, 99.5
+            elif i == 6:
+                # entry fill at 100
+                o, h, l, c = 99.6, 102.0, 99.0, 101.5
+            elif i == 7:
+                # hits +1.3R (106.5) -> fills partial TP at 105 and triggers BE stop at 100
+                o, h, l, c = 102.0, 106.5, 101.5, 106.0
+            elif i == 8:
+                # reverses back down through 100 -> stopped out at breakeven (instead of 95!)
+                o, h, l, c = 105.0, 105.2, 97.0, 98.0
+            else:
+                o, h, l, c = 97.0, 98.0, 96.0, 97.5
+            rows.append({"Open": o, "High": h, "Low": l, "Close": c, "Volume": 2_000_000.0})
+        df = pd.DataFrame(rows, index=dates)
+
+        contract = AiReplayContract(
+            sample_id="TM-TEST-001",
+            symbol="TMTEST",
+            decision_date=dates[5].strftime("%Y-%m-%d"),
+            direction="long",
+            primary_pattern="BOP",
+            internal_label="none",
+            market_cycle="strong_bull_trend",
+            order_branch="stop_confirmation",
+            entry_trigger=100.0,
+            structural_stop=95.0,
+            first_obstacle=112.5,
+            target_price=112.5,
+            max_hold_bars=20,
+            gap_policy="skip",
+            label_source="ai_visual_review",
+            reviewer_id="unit_test",
+            daily_context_window=">=2y",
+            event_context="clear",
+            lineage_id="TMTEST:BOP:1",
+            daily_ema20_slope="up",
+            daily_ema50_slope="up",
+            h_l_ema_slope_gate="not_applicable",
+            meta_confluence="absent",
+            meta_zone="none",
+            meta_components="",
+            pre_entry_space_R=2.5,
+            space_status="strict_ge_1R",
+            chart_sha256="d" * 64,
+            confidence=0.80,
+        )
+
+        # Fixed baseline loses -1R on bar 8 drop to 97 (wait low=97 stays >95, so falls to time_exit)
+        # With partial_tp=1.0R + breakeven=1.0R, bar 7 locks +1R on 50% and bar 8 exits remaining 50% at BE!
+        cfg_tm = NautilusPortfolioConfig(
+            initial_cash=100_000.0,
+            risk_per_trade_pct=0.01,
+            commission_bps=0.0,
+            slippage_bps=0.0,
+            partial_take_profit_r=1.0,
+            partial_take_profit_frac=0.5,
+            breakeven_at_r=1.0,
+            bootstrap_iterations=100,
+        )
+        out = run_nautilus_portfolio_backtest([contract], {"TMTEST": df, "SPY": df}, config=cfg_tm)
+        self.assertEqual(out["trade_summary"]["executed_trades"], 1)
+        pos = out["positions"][0]
+        self.assertGreater(pos["net_pnl_usd"], 0.0)
+        self.assertIn("partial_tp", pos["exit_reason"])
+
+        wf = run_nautilus_walk_forward([contract], {"TMTEST": df, "SPY": df}, config=cfg_tm, n_folds=2)
+        self.assertGreaterEqual(wf["n_folds"], 1)
+
+        with TemporaryDirectory() as tmp:
+            bundle = export_nautilus_verification_bundle(
+                tmp,
+                portfolio_output=out,
+                walk_forward_output=wf,
+                render_tearsheet=True,
+            )
+            ts_png = Path(bundle["tearsheet_png"])
+            self.assertTrue(ts_png.is_file())
+            self.assertGreater(ts_png.stat().st_size, 5_000)
+            md_text = Path(bundle["report_md"]).read_text(encoding="utf-8")
+            self.assertIn("Walk-Forward Out-of-Sample Stability", md_text)
+            self.assertIn("Survivorship Bias", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

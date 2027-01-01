@@ -78,6 +78,10 @@ class BenchmarkConfig:
     default_rr_target: float = 2.0
     max_hold_bars: int = 15
     gap_policy: str = "skip"
+    min_signal_body_ratio: float = 0.0
+    min_signal_close_strength: float = 0.0
+    max_ema20_extension_atr: float | None = None
+    require_strong_a_leg: bool = False
     cooldown_bars: int = 10
     mtf_filter: str | None = None  # e.g. "aligned" to keep only Weekly-aligned setups
     commission: float = 0.0
@@ -171,6 +175,10 @@ def run_rolling_blind_benchmark(
         default_rr_target=cfg.default_rr_target,
         max_hold_bars=cfg.max_hold_bars,
         default_gap_policy=cfg.gap_policy,
+        min_signal_body_ratio=cfg.min_signal_body_ratio,
+        min_signal_close_strength=cfg.min_signal_close_strength,
+        max_ema20_extension_atr=cfg.max_ema20_extension_atr,
+        require_strong_a_leg=cfg.require_strong_a_leg,
     )
 
     total_evaluated_snapshots = 0
@@ -180,11 +188,12 @@ def run_rolling_blind_benchmark(
     for cutoff_ts in cutoff_dates:
         cutoff_str = cutoff_ts.strftime("%Y-%m-%d")
         # STRICT BLIND ISOLATION: slice every symbol <= cutoff_ts before Stage 1/2/3.
+        # Cap lookback to 550 bars (>=504 bars for '>=2y' & EMA200/Weekly EMA50) for fast multi-year scans.
         blind_all: dict[str, pd.DataFrame] = {}
         for sym, df in universe.items():
             sliced = slice_as_of(df, cutoff_ts)
             if len(sliced) >= prefilter_cfg.min_bars and pd.Timestamp(sliced.index[-1]).normalize() == cutoff_ts:
-                blind_all[sym] = sliced
+                blind_all[sym] = sliced.iloc[-550:] if len(sliced) > 550 else sliced
         if not blind_all:
             continue
 

@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from pa_research_backtest._fs import sha256_bytes
+from pa_research_screener.features import compute_ema
 from pa_research_screener.models import AiReplayContract, SCREENER_VERSION
 from pa_research_screener.replay_adapter import (
     _first_opportunity,
@@ -117,6 +118,11 @@ class NautilusPortfolioConfig:
     benchmark_symbol: str = "SPY"
     bootstrap_iterations: int = 2000
     random_seed: int = 42
+    breakeven_at_r: float | None = None
+    partial_take_profit_r: float | None = None
+    partial_take_profit_frac: float = 0.5
+    trail_ema20_after_r: float | None = None
+    exit_before_earnings_sessions: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -835,6 +841,7 @@ def run_nautilus_portfolio_backtest(
     universe: Mapping[str, pd.DataFrame],
     *,
     config: NautilusPortfolioConfig | None = None,
+    earnings_dates_by_symbol: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Run a unified multi-stock portfolio backtest inside one NautilusTrader BacktestEngine."""
     cfg = config or NautilusPortfolioConfig()
@@ -917,6 +924,14 @@ def run_nautilus_portfolio_backtest(
     bar_types: dict[str, Any] = {}
     all_bars: list[Any] = []
     close_lookup: dict[str, dict[int, float]] = {}
+    ema20_lookup: dict[str, dict[int, float]] = {}
+    earnings_ts_by_sym: dict[str, list[pd.Timestamp]] = {}
+
+    if earnings_dates_by_symbol:
+        for esym, edates in earnings_dates_by_symbol.items():
+            parsed = sorted({_norm_ts(d) for d in edates if str(d).strip()})
+            if parsed:
+                earnings_ts_by_sym[esym.strip().upper()] = parsed
 
     for sym in traded_symbols:
         inst = _build_equity_instrument(nt, sym, venue, fee_rate=total_fee_rate)
@@ -927,7 +942,13 @@ def run_nautilus_portfolio_backtest(
         )
         instruments[sym] = inst
         bar_types[sym] = bt
-        sub_df = norm_universe[sym].loc[norm_universe[sym].index >= min_dec]
+        full_df = norm_universe[sym]
+        if cfg.trail_ema20_after_r is not None:
+            ema20_vals = compute_ema(full_df["Close"].to_numpy(dtype=float), 20)
+            ema20_lookup[sym] = {
+                _utc_ns(dt): float(val) for dt, val in zip(full_df.index, ema20_vals)
+            }
+        sub_df = full_df.loc[full_df.index >= min_dec]
         all_bars.extend(_df_to_nautilus_bars(nt, sub_df, bt))
         close_lookup[sym] = {
             _utc_ns(dt): float(px) for dt, px in zip(sub_df.index, sub_df["Close"].to_numpy(dtype=float))
@@ -964,8 +985,9 @@ def run_nautilus_portfolio_backtest(
             unreal = 0.0
             for s, info in active_open.items():
                 px = last_seen_close.get(s, info["entry_px"])
+                rem_qty = info.get("remaining_qty", info["qty"])
                 diff = (px - info["entry_px"]) if info["direction"] == "long" else (info["entry_px"] - px)
-                unreal += diff * info["qty"]
+                unreal += diff * rem_qty
             return realized_bal + unreal
 
         def _record_mtm(self, ts_ns: int) -> None:
@@ -974,8 +996,9 @@ def run_nautilus_portfolio_backtest(
             unreal = 0.0
             for s, info in active_open.items():
                 px = last_seen_close.get(s, info["entry_px"])
+                rem_qty = info.get("remaining_qty", info["qty"])
                 diff = (px - info["entry_px"]) if info["direction"] == "long" else (info["entry_px"] - px)
-                unreal += diff * info["qty"]
+                unreal += diff * rem_qty
             daily_snapshots[ts_ns] = {
                 "equity": realized_bal + unreal,
                 "cash_balance": realized_bal,
@@ -983,24 +1006,118 @@ def run_nautilus_portfolio_backtest(
                 "open_positions": len(active_open),
             }
 
+        def _resubmit_protective_exits(self, sym: str, inst: Any, info: dict[str, Any], stop_px: float) -> None:
+            contract: AiReplayContract = info["contract"]
+            rem_int = int(round(info.get("remaining_qty", info["qty"])))
+            if rem_int < 1:
+                return
+            self.cancel_all_orders(inst.id)
+            exit_side = OrderSide.SELL if contract.direction == "long" else OrderSide.BUY
+            qty_obj = Quantity.from_int(rem_int)
+            tp = self.order_factory.limit(
+                instrument_id=inst.id,
+                order_side=exit_side,
+                quantity=qty_obj,
+                price=Price(round(float(contract.target_price), 4), 4),
+                time_in_force=TimeInForce.GTC,
+                reduce_only=True,
+            )
+            sl = self.order_factory.stop_market(
+                instrument_id=inst.id,
+                order_side=exit_side,
+                quantity=qty_obj,
+                trigger_price=Price(round(float(stop_px), 4), 4),
+                time_in_force=TimeInForce.GTC,
+                reduce_only=True,
+            )
+            cid_to_sym_role[tp.client_order_id] = (sym, "exit")
+            cid_to_sym_role[sl.client_order_id] = (sym, "exit")
+            self.submit_order(tp)
+            self.submit_order(sl)
+            info["current_stop_px"] = float(stop_px)
+
         def on_bar(self, bar: Any) -> None:
             sym = bar.bar_type.instrument_id.symbol.value
             inst = instruments[sym]
-            last_seen_close[sym] = float(bar.close.as_double())
+            bar_close = float(bar.close.as_double())
+            bar_high = float(bar.high.as_double())
+            bar_low = float(bar.low.as_double())
+            last_seen_close[sym] = bar_close
             sym_bar_counts[sym] += 1
             cur_idx = sym_bar_counts[sym]
 
-            # 1. Manage existing open position (time-stop or final bar close)
+            # 1. Manage existing open position (earnings guard, EMA20 trail, breakeven, time-stop, data end)
             if sym in active_open:
                 info = active_open[sym]
                 info["bars_held"] += 1
                 contract = info["contract"]
-                if info["bars_held"] >= contract.max_hold_bars and not info.get("time_closing"):
+                risk_unit = max(float(info["risk_per_unit"]), 1e-8)
+                fav_move = (
+                    (bar_high - info["entry_px"])
+                    if info["direction"] == "long"
+                    else (info["entry_px"] - bar_low)
+                )
+                fav_r = fav_move / risk_unit
+                info["max_fav_r"] = max(float(info.get("max_fav_r", 0.0)), fav_r)
+
+                closing_now = False
+                if (
+                    cfg.exit_before_earnings_sessions is not None
+                    and cfg.exit_before_earnings_sessions > 0
+                    and sym in earnings_ts_by_sym
+                    and not info.get("time_closing")
+                ):
+                    cur_dt = pd.Timestamp(bar.ts_event, tz="UTC").tz_localize(None).normalize()
+                    max_cal_days = max(1, int(cfg.exit_before_earnings_sessions) * 2)
+                    for edt in earnings_ts_by_sym[sym]:
+                        delta_days = (edt - cur_dt).days
+                        if 0 <= delta_days <= max_cal_days:
+                            info["time_closing"] = True
+                            info["exit_reason_hint"] = "earnings_exit"
+                            self.cancel_all_orders(inst.id)
+                            self.close_all_positions(inst.id)
+                            closing_now = True
+                            break
+
+                if (
+                    not closing_now
+                    and cfg.trail_ema20_after_r is not None
+                    and not info.get("time_closing")
+                ):
+                    if info["max_fav_r"] >= cfg.trail_ema20_after_r:
+                        info["trail_armed"] = True
+                    if info.get("trail_armed"):
+                        ema20_val = ema20_lookup.get(sym, {}).get(bar.ts_event)
+                        if ema20_val is not None:
+                            crossed_ema = (
+                                (bar_close < ema20_val)
+                                if info["direction"] == "long"
+                                else (bar_close > ema20_val)
+                            )
+                            if crossed_ema:
+                                info["time_closing"] = True
+                                info["exit_reason_hint"] = "ema20_trail_exit"
+                                self.cancel_all_orders(inst.id)
+                                self.close_all_positions(inst.id)
+                                closing_now = True
+
+                if (
+                    not closing_now
+                    and cfg.breakeven_at_r is not None
+                    and not info.get("breakeven_moved")
+                    and not info.get("time_closing")
+                    and info["max_fav_r"] >= cfg.breakeven_at_r
+                ):
+                    # Strictly causal: tighten resting stop to entry price at bar close for subsequent bars.
+                    info["breakeven_moved"] = True
+                    self._resubmit_protective_exits(sym, inst, info, info["entry_px"])
+
+                if not closing_now and info["bars_held"] >= contract.max_hold_bars and not info.get("time_closing"):
                     info["time_closing"] = True
                     info["exit_reason_hint"] = "time_exit"
                     self.cancel_all_orders(inst.id)
                     self.close_all_positions(inst.id)
-                elif bar.ts_event == last_ts_ns and not info.get("time_closing"):
+                elif not closing_now and bar.ts_event == last_ts_ns and not info.get("time_closing"):
                     info["time_closing"] = True
                     info["exit_reason_hint"] = "data_end"
                     self.cancel_all_orders(inst.id)
@@ -1110,64 +1227,169 @@ def run_nautilus_portfolio_backtest(
                     "entry_px": entry_px,
                     "entry_ts": event.ts_event,
                     "qty": qty,
+                    "remaining_qty": qty,
                     "direction": contract.direction,
                     "risk_per_unit": risk_unit,
                     "bars_held": 0,
                     "entry_equity": pinfo["entry_equity"],
                     "entry_comm": float(event.commission.as_double()) if event.commission is not None else 0.0,
+                    "partial_gross_pnl": 0.0,
+                    "partial_comm": 0.0,
+                    "partial_filled": False,
+                    "breakeven_moved": False,
+                    "trail_armed": False,
+                    "max_fav_r": 0.0,
+                    "current_stop_px": float(contract.structural_stop),
                     "exit_reason_hint": None,
                 }
                 exit_side = OrderSide.SELL if contract.direction == "long" else OrderSide.BUY
-                tp = self.order_factory.limit(
-                    instrument_id=inst.id,
-                    order_side=exit_side,
-                    quantity=event.last_qty,
-                    price=Price(round(float(contract.target_price), 4), 4),
-                    time_in_force=TimeInForce.GTC,
-                    reduce_only=True,
+                qty_total = int(round(qty))
+                use_partial = (
+                    cfg.partial_take_profit_r is not None
+                    and cfg.partial_take_profit_r > 0
+                    and 0.0 < cfg.partial_take_profit_frac < 1.0
+                    and qty_total >= 2
+                    and risk_unit > 1e-6
                 )
-                sl = self.order_factory.stop_market(
-                    instrument_id=inst.id,
-                    order_side=exit_side,
-                    quantity=event.last_qty,
-                    trigger_price=Price(round(float(contract.structural_stop), 4), 4),
-                    time_in_force=TimeInForce.GTC,
-                    reduce_only=True,
-                )
-                cid_to_sym_role[tp.client_order_id] = (sym, "exit")
-                cid_to_sym_role[sl.client_order_id] = (sym, "exit")
-                self.submit_order(tp)
-                self.submit_order(sl)
+                if use_partial:
+                    tp1_px = (
+                        entry_px + cfg.partial_take_profit_r * risk_unit
+                        if contract.direction == "long"
+                        else max(0.01, entry_px - cfg.partial_take_profit_r * risk_unit)
+                    )
+                    tp1_before_full = (
+                        (tp1_px < float(contract.target_price) - 1e-4)
+                        if contract.direction == "long"
+                        else (tp1_px > float(contract.target_price) + 1e-4)
+                    )
+                    use_partial = tp1_before_full
+
+                if use_partial:
+                    qty_tp1 = max(1, min(qty_total - 1, int(round(qty_total * cfg.partial_take_profit_frac))))
+                    qty_tp2 = qty_total - qty_tp1
+                    tp1 = self.order_factory.limit(
+                        instrument_id=inst.id,
+                        order_side=exit_side,
+                        quantity=Quantity.from_int(qty_tp1),
+                        price=Price(round(float(tp1_px), 4), 4),
+                        time_in_force=TimeInForce.GTC,
+                        reduce_only=True,
+                    )
+                    tp2 = self.order_factory.limit(
+                        instrument_id=inst.id,
+                        order_side=exit_side,
+                        quantity=Quantity.from_int(qty_tp2),
+                        price=Price(round(float(contract.target_price), 4), 4),
+                        time_in_force=TimeInForce.GTC,
+                        reduce_only=True,
+                    )
+                    sl = self.order_factory.stop_market(
+                        instrument_id=inst.id,
+                        order_side=exit_side,
+                        quantity=event.last_qty,
+                        trigger_price=Price(round(float(contract.structural_stop), 4), 4),
+                        time_in_force=TimeInForce.GTC,
+                        reduce_only=True,
+                    )
+                    cid_to_sym_role[tp1.client_order_id] = (sym, "partial_tp")
+                    cid_to_sym_role[tp2.client_order_id] = (sym, "exit")
+                    cid_to_sym_role[sl.client_order_id] = (sym, "exit")
+                    self.submit_order(tp1)
+                    self.submit_order(tp2)
+                    self.submit_order(sl)
+                else:
+                    tp = self.order_factory.limit(
+                        instrument_id=inst.id,
+                        order_side=exit_side,
+                        quantity=event.last_qty,
+                        price=Price(round(float(contract.target_price), 4), 4),
+                        time_in_force=TimeInForce.GTC,
+                        reduce_only=True,
+                    )
+                    sl = self.order_factory.stop_market(
+                        instrument_id=inst.id,
+                        order_side=exit_side,
+                        quantity=event.last_qty,
+                        trigger_price=Price(round(float(contract.structural_stop), 4), 4),
+                        time_in_force=TimeInForce.GTC,
+                        reduce_only=True,
+                    )
+                    cid_to_sym_role[tp.client_order_id] = (sym, "exit")
+                    cid_to_sym_role[sl.client_order_id] = (sym, "exit")
+                    self.submit_order(tp)
+                    self.submit_order(sl)
+            elif role == "partial_tp":
+                info = active_open.get(sym)
+                if info is not None:
+                    p_qty = float(event.last_qty.as_double())
+                    p_px = float(event.last_px.as_double())
+                    p_comm = float(event.commission.as_double()) if event.commission is not None else 0.0
+                    p_gross = (
+                        (p_px - info["entry_px"]) * p_qty
+                        if info["direction"] == "long"
+                        else (info["entry_px"] - p_px) * p_qty
+                    )
+                    info["partial_gross_pnl"] += p_gross
+                    info["partial_comm"] += p_comm
+                    info["partial_filled"] = True
+                    info["remaining_qty"] = max(0.0, info["remaining_qty"] - p_qty)
+                    if info["remaining_qty"] <= 1e-6:
+                        self._finalize_exit(sym, event, final_leg_already_counted=True)
+                        self.cancel_all_orders(inst.id)
+                    else:
+                        new_stop = info["current_stop_px"]
+                        if cfg.breakeven_at_r is not None and (
+                            cfg.partial_take_profit_r is not None
+                            and cfg.partial_take_profit_r >= cfg.breakeven_at_r
+                        ):
+                            new_stop = info["entry_px"]
+                            info["breakeven_moved"] = True
+                        self._resubmit_protective_exits(sym, inst, info, new_stop)
             elif role == "exit":
                 if sym in active_open:
                     self._finalize_exit(sym, event)
                     self.cancel_all_orders(inst.id)
 
-        def _finalize_exit(self, sym: str, event: Any) -> None:
+        def _finalize_exit(
+            self, sym: str, event: Any, *, final_leg_already_counted: bool = False
+        ) -> None:
             info = active_open.pop(sym, None)
             if info is None:
                 return
             contract: AiReplayContract = info["contract"]
             entry_px = info["entry_px"]
             exit_px = float(event.last_px.as_double())
-            qty = info["qty"]
-            exit_comm = float(event.commission.as_double()) if event.commission is not None else 0.0
-            total_comm = info["entry_comm"] + exit_comm
-            gross_pnl = (
-                (exit_px - entry_px) * qty
-                if contract.direction == "long"
-                else (entry_px - exit_px) * qty
-            )
+            total_qty = info["qty"]
+            if final_leg_already_counted:
+                final_gross = 0.0
+                exit_comm = 0.0
+            else:
+                rem_qty = info.get("remaining_qty", total_qty)
+                exit_comm = float(event.commission.as_double()) if event.commission is not None else 0.0
+                final_gross = (
+                    (exit_px - entry_px) * rem_qty
+                    if contract.direction == "long"
+                    else (entry_px - exit_px) * rem_qty
+                )
+            total_comm = info["entry_comm"] + info.get("partial_comm", 0.0) + exit_comm
+            gross_pnl = info.get("partial_gross_pnl", 0.0) + final_gross
             net_pnl = gross_pnl - total_comm
-            risk_usd = info["risk_per_unit"] * qty
+            risk_usd = info["risk_per_unit"] * total_qty
             realized_r = round(net_pnl / risk_usd, 4) if risk_usd > 1e-8 else None
             ret_on_eq = net_pnl / max(info["entry_equity"], 1.0)
-            exit_reason = info.get("exit_reason_hint") or _classify_nautilus_exit(
-                contract,
-                exit_px,
-                time_exit_triggered=False,
-                end_of_data=(event.ts_event == last_ts_ns),
-            )
+            if info.get("exit_reason_hint"):
+                exit_reason = str(info["exit_reason_hint"])
+            elif info.get("breakeven_moved") and abs(exit_px - entry_px) <= max(1e-3, abs(entry_px) * 0.004):
+                exit_reason = "breakeven_stop"
+            else:
+                exit_reason = _classify_nautilus_exit(
+                    contract,
+                    exit_px,
+                    time_exit_triggered=False,
+                    end_of_data=(event.ts_event == last_ts_ns),
+                )
+            if info.get("partial_filled") and not exit_reason.startswith("partial_"):
+                exit_reason = f"partial_tp_then_{exit_reason}"
             completed_trades.append(
                 {
                     "sample_id": contract.sample_id,
@@ -1179,7 +1401,7 @@ def run_nautilus_portfolio_backtest(
                     "direction": contract.direction,
                     "primary_pattern": contract.primary_pattern,
                     "order_branch": contract.order_branch,
-                    "qty": int(round(qty)),
+                    "qty": int(round(total_qty)),
                     "entry_price": round(entry_px, 4),
                     "exit_price": round(exit_px, 4),
                     "structural_stop": round(contract.structural_stop, 4),
@@ -1333,9 +1555,250 @@ def run_nautilus_portfolio_backtest(
     }
 
 
+def run_nautilus_walk_forward(
+    contracts: Sequence[AiReplayContract],
+    universe: Mapping[str, pd.DataFrame],
+    *,
+    config: NautilusPortfolioConfig | None = None,
+    n_folds: int = 4,
+    earnings_dates_by_symbol: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, Any]:
+    """Evaluate out-of-sample stability across sequential chronological walk-forward folds."""
+    cfg = config or NautilusPortfolioConfig()
+    folds_requested = max(2, int(n_folds))
+    ordered = sorted(contracts, key=lambda c: (c.decision_date, c.sample_id))
+    unique_dates = sorted({_norm_ts(c.decision_date) for c in ordered})
+    if len(unique_dates) < folds_requested:
+        folds_requested = max(1, len(unique_dates))
+
+    fold_reports: list[dict[str, Any]] = []
+    if unique_dates:
+        date_chunks = np.array_split(np.array(unique_dates, dtype=object), folds_requested)
+        for idx, chunk in enumerate(date_chunks, start=1):
+            if len(chunk) == 0:
+                continue
+            start_dt = pd.Timestamp(chunk[0])
+            end_dt = pd.Timestamp(chunk[-1])
+            fold_contracts = [
+                c
+                for c in ordered
+                if start_dt <= _norm_ts(c.decision_date) <= end_dt
+            ]
+            if not fold_contracts:
+                continue
+            fold_out = run_nautilus_portfolio_backtest(
+                fold_contracts,
+                universe,
+                config=cfg,
+                earnings_dates_by_symbol=earnings_dates_by_symbol,
+            )
+            pm = fold_out["portfolio_metrics"]
+            ts = fold_out["trade_summary"]
+            fold_reports.append(
+                {
+                    "fold": idx,
+                    "signal_start_date": start_dt.strftime("%Y-%m-%d"),
+                    "signal_end_date": end_dt.strftime("%Y-%m-%d"),
+                    "input_contracts": len(fold_contracts),
+                    "executed_trades": ts.get("executed_trades", 0),
+                    "win_rate_pct": ts.get("win_rate_pct"),
+                    "avg_realized_R": ts.get("avg_realized_R"),
+                    "profit_factor_usd": ts.get("profit_factor_usd"),
+                    "total_return_pct": pm.get("total_return_pct"),
+                    "benchmark_return_pct": pm.get("benchmark_total_return_pct"),
+                    "sharpe_ratio": pm.get("sharpe_ratio"),
+                    "max_drawdown_pct": pm.get("max_drawdown_pct"),
+                }
+            )
+
+    rets = [f["total_return_pct"] for f in fold_reports if f.get("total_return_pct") is not None]
+    sharpes = [f["sharpe_ratio"] for f in fold_reports if f.get("sharpe_ratio") is not None]
+    dds = [f["max_drawdown_pct"] for f in fold_reports if f.get("max_drawdown_pct") is not None]
+    pos_folds = sum(1 for r in rets if float(r) > 0)
+    compounded = 1.0
+    for r in rets:
+        compounded *= 1.0 + float(r) / 100.0
+
+    return {
+        "n_folds": len(fold_reports),
+        "positive_folds": pos_folds,
+        "positive_fold_rate_pct": round(pos_folds / len(rets) * 100.0, 2) if rets else None,
+        "compounded_oos_return_pct": round((compounded - 1.0) * 100.0, 2) if rets else None,
+        "median_fold_return_pct": round(float(np.median(rets)), 2) if rets else None,
+        "median_fold_sharpe": round(float(np.median(sharpes)), 3) if sharpes else None,
+        "worst_fold_max_dd_pct": round(float(np.max(dds)), 2) if dds else None,
+        "folds": fold_reports,
+    }
+
+
+def render_nautilus_tearsheet_png(
+    portfolio_output: Mapping[str, Any],
+    output_path: str | Path,
+    *,
+    walk_forward_output: Mapping[str, Any] | None = None,
+) -> Path:
+    """Render a 4-panel visual performance tearsheet PNG (Equity vs SPY, Drawdown, Monthly Heatmap, R-Dist)."""
+    import matplotlib  # noqa: PLC0415
+
+    matplotlib.use("Agg")
+    import matplotlib.dates as mdates  # noqa: PLC0415
+    import matplotlib.pyplot as plt  # noqa: PLC0415
+
+    dest = Path(output_path).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    eq_df = portfolio_output.get("equity_curve")
+    pm = portfolio_output.get("portfolio_metrics") or {}
+    ts = portfolio_output.get("trade_summary") or {}
+    positions = list(portfolio_output.get("positions") or [])
+    monthly = dict(portfolio_output.get("monthly_returns_pct") or {})
+    bm_sym = str(pm.get("benchmark_symbol") or "SPY")
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 9.5), dpi=130)
+    fig.patch.set_facecolor("#ffffff")
+    fig.suptitle(
+        (
+            f"NautilusTrader PA Portfolio Tearsheet | Return: {pm.get('total_return_pct', 'n/a')}% "
+            f"(vs {bm_sym}: {pm.get('benchmark_total_return_pct', 'n/a')}%) | "
+            f"Sharpe: {pm.get('sharpe_ratio', 'n/a')} | Max DD: {pm.get('max_drawdown_pct', 'n/a')}% | "
+            f"Trades: {ts.get('executed_trades', 0)}"
+        ),
+        fontsize=11.5,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Panel 1: Equity Curve vs Benchmark
+    ax1 = axes[0, 0]
+    if isinstance(eq_df, pd.DataFrame) and not eq_df.empty and "equity" in eq_df.columns:
+        dates = pd.to_datetime(eq_df.index)
+        ax1.plot(dates, eq_df["equity"].to_numpy(dtype=float), color="#1b6ca8", linewidth=1.8, label="PA Portfolio")
+        if "benchmark_equity" in eq_df.columns and eq_df["benchmark_equity"].notna().any():
+            ax1.plot(
+                dates,
+                eq_df["benchmark_equity"].to_numpy(dtype=float),
+                color="#888888",
+                linewidth=1.3,
+                linestyle="--",
+                label=f"{bm_sym} Buy & Hold",
+            )
+        ax1.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
+        ax1.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+        ax1.legend(loc="upper left", fontsize=8.5, frameon=True)
+        ax1.grid(True, alpha=0.25)
+    else:
+        ax1.text(0.5, 0.5, "No equity curve data", ha="center", va="center", transform=ax1.transAxes)
+    ax1.set_title("Cumulative Equity Curve (USD)", fontsize=10, fontweight="bold")
+    ax1.set_ylabel("Equity ($)")
+
+    # Panel 2: Underwater Drawdown Curve
+    ax2 = axes[0, 1]
+    if isinstance(eq_df, pd.DataFrame) and not eq_df.empty and "equity" in eq_df.columns:
+        dates = pd.to_datetime(eq_df.index)
+        eq_s = eq_df["equity"].astype(float)
+        dd_pct = ((eq_s / eq_s.cummax()) - 1.0) * 100.0
+        ax2.fill_between(dates, dd_pct, 0.0, color="#d9534f", alpha=0.35, label="PA Drawdown")
+        ax2.plot(dates, dd_pct, color="#c9302c", linewidth=1.2)
+        if "benchmark_equity" in eq_df.columns and eq_df["benchmark_equity"].notna().any():
+            bm_s = eq_df["benchmark_equity"].astype(float)
+            bm_dd = ((bm_s / bm_s.cummax()) - 1.0) * 100.0
+            ax2.plot(dates, bm_dd, color="#666666", linewidth=1.1, linestyle="--", label=f"{bm_sym} DD")
+        ax2.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+        ax2.legend(loc="lower left", fontsize=8.5, frameon=True)
+        ax2.grid(True, alpha=0.25)
+    else:
+        ax2.text(0.5, 0.5, "No drawdown data", ha="center", va="center", transform=ax2.transAxes)
+    ax2.set_title("Underwater Drawdown (%)", fontsize=10, fontweight="bold")
+    ax2.set_ylabel("Drawdown (%)")
+
+    # Panel 3: Monthly Returns Heatmap
+    ax3 = axes[1, 0]
+    if monthly:
+        parsed_ym: dict[tuple[int, int], float] = {}
+        years_set: set[int] = set()
+        for ym, val in monthly.items():
+            parts = str(ym).split("-")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                yr, mo = int(parts[0]), int(parts[1])
+                parsed_ym[(yr, mo)] = float(val)
+                years_set.add(yr)
+        years = sorted(years_set)
+        if years:
+            grid = np.full((len(years), 12), np.nan, dtype=float)
+            for r_i, yr in enumerate(years):
+                for c_i in range(12):
+                    if (yr, c_i + 1) in parsed_ym:
+                        grid[r_i, c_i] = parsed_ym[(yr, c_i + 1)]
+            vmax = max(5.0, float(np.nanmax(np.abs(grid)))) if np.isfinite(grid).any() else 5.0
+            masked = np.ma.masked_invalid(grid)
+            cmap = plt.cm.RdYlGn.copy()
+            cmap.set_bad(color="#f4f4f4")
+            ax3.imshow(masked, cmap=cmap, vmin=-vmax, vmax=vmax, aspect="auto")
+            ax3.set_xticks(range(12))
+            ax3.set_xticklabels(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], fontsize=8)
+            ax3.set_yticks(range(len(years)))
+            ax3.set_yticklabels([str(y) for y in years], fontsize=8.5)
+            for r_i in range(len(years)):
+                for c_i in range(12):
+                    v = grid[r_i, c_i]
+                    if np.isfinite(v):
+                        ax3.text(c_i, r_i, f"{v:+.1f}", ha="center", va="center", fontsize=7.2, color="#111111")
+        else:
+            ax3.text(0.5, 0.5, "No monthly returns", ha="center", va="center", transform=ax3.transAxes)
+    else:
+        ax3.text(0.5, 0.5, "No monthly returns", ha="center", va="center", transform=ax3.transAxes)
+    ax3.set_title("Monthly Returns Heatmap (%)", fontsize=10, fontweight="bold")
+
+    # Panel 4: Realized-R Distribution + Summary Box
+    ax4 = axes[1, 1]
+    r_vals = [float(p["realized_R"]) for p in positions if p.get("realized_R") is not None]
+    if r_vals:
+        bins = min(24, max(8, int(math.sqrt(len(r_vals)) * 2)))
+        ax4.hist(r_vals, bins=bins, color="#2e8b57", alpha=0.72, edgecolor="#1c5636")
+        mean_r = float(np.mean(r_vals))
+        ax4.axvline(0.0, color="#333333", linestyle="--", linewidth=1.1)
+        ax4.axvline(mean_r, color="#c9302c", linestyle="-", linewidth=1.4, label=f"Mean R = {mean_r:+.3f}R")
+        ax4.legend(loc="upper right", fontsize=8.5)
+        ax4.grid(True, alpha=0.25)
+    else:
+        ax4.text(0.5, 0.5, "No executed trades", ha="center", va="center", transform=ax4.transAxes)
+    summary_lines = [
+        f"Win Rate: {ts.get('win_rate_pct', 'n/a')}% | PF: {ts.get('profit_factor_usd', 'n/a')}",
+        f"Total R: {ts.get('total_realized_R', 'n/a')}R | Avg Hold: {ts.get('avg_bars_held', 'n/a')}d",
+        f"Calmar: {pm.get('calmar_ratio', 'n/a')} | Alpha: {pm.get('alpha_annualized_pct', 'n/a')}%",
+    ]
+    if walk_forward_output and walk_forward_output.get("n_folds"):
+        summary_lines.append(
+            f"WF OOS: {walk_forward_output.get('positive_folds')}/{walk_forward_output.get('n_folds')} pos folds "
+            f"(Med Sharpe {walk_forward_output.get('median_fold_sharpe')})"
+        )
+    ax4.text(
+        0.02,
+        0.96,
+        "\n".join(summary_lines),
+        transform=ax4.transAxes,
+        va="top",
+        ha="left",
+        fontsize=8,
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#f8f9fa", "edgecolor": "#cccccc", "alpha": 0.9},
+    )
+    ax4.set_title("Trade Realized-R Distribution", fontsize=10, fontweight="bold")
+    ax4.set_xlabel("Realized R (net of commission & slippage)")
+    ax4.set_ylabel("Trades")
+
+    fig.tight_layout(rect=(0, 0.01, 1, 0.95))
+    fig.savefig(dest, dpi=130)
+    plt.close(fig)
+    return dest
+
+
 def render_nautilus_verification_markdown(
     parity_summary: Mapping[str, Any] | None,
     portfolio_output: Mapping[str, Any],
+    *,
+    walk_forward_output: Mapping[str, Any] | None = None,
+    tearsheet_filename: str | None = None,
 ) -> str:
     """Render a comprehensive Markdown report covering dual-engine parity and portfolio stats."""
     pm = portfolio_output.get("portfolio_metrics") or {}
@@ -1355,8 +1818,14 @@ def render_nautilus_verification_markdown(
         f"Risk/Trade = `{float(cfg.get('risk_per_trade_pct', 0.01))*100:.1f}%` | "
         f"Max Open = `{cfg.get('max_open_positions', 5)}` | Max/Sector = `{cfg.get('max_per_sector', 2)}` | "
         f"Costs = `{cfg.get('commission_bps', 2.0)} bps` comm + `{cfg.get('slippage_bps', 5.0)} bps` slip per side",
+        f"- **Trade Management**: Breakeven = `{cfg.get('breakeven_at_r')}` | "
+        f"Partial TP = `{cfg.get('partial_take_profit_r')}` (`{cfg.get('partial_take_profit_frac', 0.5)*100:.0f}%`) | "
+        f"EMA20 Trail = `{cfg.get('trail_ema20_after_r')}` | "
+        f"Earnings Exit Guard = `{cfg.get('exit_before_earnings_sessions')}` sessions",
         "",
     ]
+    if tearsheet_filename:
+        lines.extend([f"![NautilusTrader Tearsheet]({tearsheet_filename})", ""])
 
     if parity_summary:
         lines.extend(
@@ -1428,11 +1897,40 @@ def render_nautilus_verification_markdown(
             f"| Direction `{d}` | {m['trades']} | {_f(m['win_rate_pct'], '%')} | {_f(m['avg_realized_R'], 'R')} | "
             f"{_f(m['total_realized_R'], 'R')} | `${m['total_net_pnl_usd']:,.2f}` | {_f(m['profit_factor_usd'])} |"
         )
+    if walk_forward_output and walk_forward_output.get("folds"):
+        lines.extend(
+            [
+                "",
+                "## 5. Walk-Forward Out-of-Sample Stability",
+                "",
+                f"- **Positive Folds**: `{walk_forward_output.get('positive_folds')}/{walk_forward_output.get('n_folds')}` "
+                f"(`{_f(walk_forward_output.get('positive_fold_rate_pct'), '%')}`) | "
+                f"**Compounded OOS Return**: `{_f(walk_forward_output.get('compounded_oos_return_pct'), '%')}` | "
+                f"**Median Fold Sharpe**: `{_f(walk_forward_output.get('median_fold_sharpe'))}` | "
+                f"**Worst Fold Max DD**: `{_f(walk_forward_output.get('worst_fold_max_dd_pct'), '%')}`",
+                "",
+                "| Fold | Signal Window | Trades | Win Rate | Avg R | PF (USD) | Fold Return | Benchmark | Sharpe | Max DD |",
+                "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for fold in walk_forward_output["folds"]:
+            lines.append(
+                f"| {fold['fold']} | `{fold['signal_start_date']}` -> `{fold['signal_end_date']}` | "
+                f"{fold['executed_trades']} | {_f(fold.get('win_rate_pct'), '%')} | {_f(fold.get('avg_realized_R'), 'R')} | "
+                f"{_f(fold.get('profit_factor_usd'))} | {_f(fold.get('total_return_pct'), '%')} | "
+                f"{_f(fold.get('benchmark_return_pct'), '%')} | {_f(fold.get('sharpe_ratio'))} | "
+                f"{_f(fold.get('max_drawdown_pct'), '%')} |"
+            )
+
     lines.extend(
         [
             "",
-            "> Research-only offline cross-engine validation. Historical backtests (especially on active-constituent universes) "
-            "carry survivorship and regime limitations and do not authorize live execution.",
+            "## Methodological & Survivorship Bias Disclosure",
+            "",
+            "- **Survivorship Bias**: Active-constituent equity caches (e.g., current US liquid stock lists) exclude delisted/bankrupt tickers; "
+            "long-horizon returns can overstate live achievable expectancy until validated on point-in-time constituent histories.",
+            "- **Stage 1 vs Stage 2 Scope**: Pure algorithmic contracts reflect Stage 1 quantitative pre-filtering without human/AI chart curation.",
+            "- **Research Boundary**: Research-only offline cross-engine validation; does not authorize live trading or connect to execution systems.",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -1443,8 +1941,10 @@ def export_nautilus_verification_bundle(
     *,
     portfolio_output: Mapping[str, Any],
     parity_output: Mapping[str, Any] | None = None,
+    walk_forward_output: Mapping[str, Any] | None = None,
+    render_tearsheet: bool = True,
 ) -> dict[str, str]:
-    """Write parity audit CSV, portfolio positions/equity CSVs, summary JSON, and Markdown report."""
+    """Write parity audit CSV, portfolio positions/equity CSVs, tearsheet PNG, summary JSON, and Markdown report."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     artifacts: dict[str, str] = {}
@@ -1469,6 +1969,16 @@ def export_nautilus_verification_bundle(
         pd.DataFrame().to_csv(eq_path, index=False)
     artifacts["portfolio_equity_csv"] = str(eq_path)
 
+    tearsheet_name: str | None = None
+    if render_tearsheet:
+        ts_path = render_nautilus_tearsheet_png(
+            portfolio_output,
+            out_root / "nautilus_tearsheet.png",
+            walk_forward_output=walk_forward_output,
+        )
+        artifacts["tearsheet_png"] = str(ts_path)
+        tearsheet_name = ts_path.name
+
     summary_payload = {
         "screener_version": portfolio_output.get("screener_version", SCREENER_VERSION),
         "nautilus_version": portfolio_output.get("nautilus_version"),
@@ -1478,6 +1988,7 @@ def export_nautilus_verification_bundle(
         "portfolio_metrics": portfolio_output.get("portfolio_metrics"),
         "trade_summary": portfolio_output.get("trade_summary"),
         "bootstrap_monte_carlo": portfolio_output.get("bootstrap_monte_carlo"),
+        "walk_forward": walk_forward_output,
         "by_primary_pattern": portfolio_output.get("by_primary_pattern"),
         "by_direction": portfolio_output.get("by_direction"),
         "monthly_returns_pct": portfolio_output.get("monthly_returns_pct"),
@@ -1488,6 +1999,14 @@ def export_nautilus_verification_bundle(
     artifacts["summary_json"] = str(summary_path)
 
     report_path = out_root / "nautilus_verification_report.md"
-    report_path.write_text(render_nautilus_verification_markdown(parity_summary, portfolio_output), encoding="utf-8")
+    report_path.write_text(
+        render_nautilus_verification_markdown(
+            parity_summary,
+            portfolio_output,
+            walk_forward_output=walk_forward_output,
+            tearsheet_filename=tearsheet_name,
+        ),
+        encoding="utf-8",
+    )
     artifacts["report_md"] = str(report_path)
     return artifacts

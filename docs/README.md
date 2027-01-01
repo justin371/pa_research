@@ -52,6 +52,7 @@
 - [`H/L 订单分支、缺口政策与结果状态边界审计`](../research/backtesting/hl_order_gap_contract_audit_2026-08-29_CN.md)
 - [`H/L selection/replay 状态计数一致性审计`](../research/backtesting/hl_report_state_count_consistency_audit_2026-08-29_CN.md)
 - [`PA Research → Codex Trading 研究交接规范`](research_to_system_handoff_CN.md)
+- [`PA Screener NautilusTrader 双引擎校准与策略优化备忘录`](pa_screener_nautilus_calibration_memo_CN.md)（独立双引擎一致性审计、动态出场、多形态信号 K 线提纯、9 年跨周期与 30 图 Stage 2 盲审对照；研究层离线记录）
 - [`冻结合同回放器（backtesting.py）`](../research/backtesting/README.md)
 
 这些文件只定义 PA Research 的研究、记录和边界合同；回放器仍是人工合同的离线研究工具，不包含量化扫描器、生产交易规则或 Execution Agent 连接。

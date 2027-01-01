@@ -31,6 +31,7 @@ from pa_research_screener.nautilus_verifier import (  # noqa: E402
     NautilusPortfolioConfig,
     export_nautilus_verification_bundle,
     run_nautilus_portfolio_backtest,
+    run_nautilus_walk_forward,
     verify_contracts_with_nautilus,
 )
 from pa_research_screener.chart_renderer import render_review_chart  # noqa: E402
@@ -80,6 +81,7 @@ from pa_research_screener.market_fetch import (  # noqa: E402
 from pa_research_screener.cache_store import (  # noqa: E402
     DEFAULT_CACHE_DB,
     get_cache_stats,
+    get_earliest_bar_dates,
     get_latest_bar_dates,
     import_csv_to_cache,
     load_cached_metadata,
@@ -310,6 +312,10 @@ def _run_select(args: argparse.Namespace) -> dict:
         default_rr_target=rr_target,
         max_hold_bars=max_hold_bars,
         default_gap_policy=args.gap_policy,
+        min_signal_body_ratio=profile.min_signal_body_ratio,
+        min_signal_close_strength=profile.min_signal_close_strength,
+        max_ema20_extension_atr=profile.max_ema20_extension_atr,
+        require_strong_a_leg=profile.require_strong_a_leg,
     )
     selected, all_evaluated = select_candidates(
         universe,
@@ -328,6 +334,8 @@ def _run_select(args: argparse.Namespace) -> dict:
         render_charts=not args.no_charts,
         max_hold_bars=cfg.max_hold_bars,
         gap_policy=cfg.default_gap_policy,
+        strategy_profile_name=profile.name,
+        risk_per_trade_pct=profile.risk_per_trade_pct,
     )
     print(json.dumps({"stage": "select", **bundle}, ensure_ascii=False, indent=2))
     return bundle
@@ -395,16 +403,48 @@ def _run_web_select(args: argparse.Namespace) -> dict:
     if all_errors:
         raise SystemExit("Web review validation failed:\n  - " + "\n  - ".join(all_errors))
 
+    profile = resolve_strategy_profile(getattr(args, "strategy_profile", None))
+    patterns = _parse_csv_list(getattr(args, "patterns", None))
+    enabled_patterns = (
+        tuple(p.upper() for p in patterns) if patterns else profile.enabled_patterns
+    )
+    rr_target = args.rr_target if args.rr_target is not None else profile.default_rr_target
+
+    market_state_override = None
+    mc_path_arg = getattr(args, "market_context", None)
+    mc_candidate = (
+        Path(mc_path_arg).expanduser()
+        if mc_path_arg
+        else Path(args.reviews).resolve().parent / "market_context.json"
+    )
+    if mc_candidate.is_file():
+        try:
+            mc_payload = json.loads(mc_candidate.read_text(encoding="utf-8"))
+            if isinstance(mc_payload, dict):
+                market_state_override = str(mc_payload.get("market_state", "unknown")).strip().lower()
+        except Exception:
+            market_state_override = None
+
     cfg = WebSelectionConfig(
         top_k=args.top_k,
         min_space_r=args.min_space_r,
         min_confidence=args.min_confidence,
         min_avg_20d_dollar_volume_usd=args.min_dollar_volume,
         enforce_hl_ema_gate=not args.no_hl_ema_gate,
+        block_counter_weekly_mtf=profile.block_counter_weekly_mtf and (not getattr(args, "allow_counter_weekly", False)),
+        block_counter_market_regime=profile.block_counter_market_regime and (not getattr(args, "allow_counter_market", False)),
+        enabled_patterns=enabled_patterns,
         require_two_year_for_actionable=args.strict_2y,
-        default_rr_target=args.rr_target,
+        default_rr_target=rr_target,
+        max_hold_bars=profile.max_hold_bars,
+        risk_per_trade_pct=profile.risk_per_trade_pct,
     )
-    selected, all_evaluated = select_web_candidates(reviews, repo_root=REPO_ROOT, config=cfg)
+    selected, all_evaluated = select_web_candidates(
+        reviews,
+        repo_root=REPO_ROOT,
+        config=cfg,
+        market_state_override=market_state_override,
+    )
     as_of = args.as_of_date or (reviews[0].as_of_date if reviews else "unknown")
     out_dir = Path(args.output_dir).resolve() if args.output_dir else Path(args.reviews).resolve().parent
     bundle = export_web_selection_bundle(
@@ -413,7 +453,18 @@ def _run_web_select(args: argparse.Namespace) -> dict:
         all_evaluated=all_evaluated,
         output_dir=out_dir,
     )
-    print(json.dumps({"stage": "web_select", **bundle}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "stage": "web_select",
+                "strategy_profile": profile.name,
+                "market_state_override": market_state_override,
+                **bundle,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return bundle
 
 
@@ -610,6 +661,7 @@ def _run_cache_sync(args: argparse.Namespace) -> dict:
             include_benchmarks=not args.no_benchmarks,
         )
         latest_dates = {} if args.full_refresh else get_latest_bar_dates(db_path, symbols)
+        earliest_dates = get_earliest_bar_dates(db_path, symbols) if getattr(args, "backfill_before", None) else {}
         all_fresh_syms = [s for s in symbols if s not in latest_dates]
         if args.max_fresh is not None and args.max_fresh >= 0:
             fresh_syms = all_fresh_syms[: args.max_fresh]
@@ -617,25 +669,48 @@ def _run_cache_sync(args: argparse.Namespace) -> dict:
             fresh_syms = all_fresh_syms
         remaining_uncached = len(all_fresh_syms) - len(fresh_syms)
 
+        backfill_before = getattr(args, "backfill_before", None)
+        all_backfill_syms: list[str] = []
+        backfill_syms: list[str] = []
+        if backfill_before:
+            bf_cutoff = date.fromisoformat(backfill_before).isoformat()
+            all_backfill_syms = [
+                s for s in symbols if s in earliest_dates and earliest_dates[s] > bf_cutoff
+            ]
+            max_bf = getattr(args, "max_backfill", None)
+            if max_bf is not None and max_bf >= 0:
+                backfill_syms = all_backfill_syms[:max_bf]
+            else:
+                backfill_syms = all_backfill_syms
+        remaining_backfill = len(all_backfill_syms) - len(backfill_syms)
+        backfill_set = set(backfill_syms)
+
         if args.fresh_only:
             inc_syms = []
             skipped_up_to_date = len([s for s in symbols if s in latest_dates])
         elif args.as_of_date and not args.full_refresh:
             cutoff_str = date.fromisoformat(args.as_of_date).isoformat()
-            inc_syms = [s for s in symbols if s in latest_dates and latest_dates[s] < cutoff_str]
-            skipped_up_to_date = len([s for s in symbols if s in latest_dates and latest_dates[s] >= cutoff_str])
+            inc_syms = [
+                s for s in symbols
+                if s in latest_dates and s not in backfill_set and latest_dates[s] < cutoff_str
+            ]
+            skipped_up_to_date = len(
+                [s for s in symbols if s in latest_dates and s not in backfill_set and latest_dates[s] >= cutoff_str]
+            )
         else:
-            inc_syms = [s for s in symbols if s in latest_dates]
+            inc_syms = [s for s in symbols if s in latest_dates and s not in backfill_set]
             skipped_up_to_date = 0
 
         total_fetched = 0
         total_failed: dict[str, str] = {}
         rows_upserted = 0
+        explicit_start = getattr(args, "start_date", None)
 
         if fresh_syms:
             res = fetch_universe_daily_ohlcv(
                 fresh_syms,
                 source=args.source,
+                start_date=explicit_start,
                 lookback_days=args.lookback_days,
                 max_workers=args.workers,
                 timeout_sec=args.timeout_sec,
@@ -650,6 +725,27 @@ def _run_cache_sync(args: argparse.Namespace) -> dict:
             total_fetched += len(res.succeeded)
             total_failed.update(res.failed)
             rows_upserted += written["rows_upserted"]
+
+        if backfill_syms:
+            bf_start = explicit_start or backfill_before
+            res_bf = fetch_universe_daily_ohlcv(
+                backfill_syms,
+                source=args.source,
+                start_date=bf_start,
+                end_date=args.as_of_date,
+                lookback_days=args.lookback_days,
+                max_workers=args.workers,
+                timeout_sec=args.timeout_sec,
+                futu_host=args.futu_host,
+                futu_port=args.futu_port,
+                futu_private_key_path=args.futu_private_key,
+                futu_webapi_url=args.futu_webapi_url,
+                default_market=args.market_prefix,
+            )
+            written_bf = upsert_universe_bars(db_path, res_bf.universe, source_by_symbol=res_bf.source_used)
+            total_fetched += len(res_bf.succeeded)
+            total_failed.update(res_bf.failed)
+            rows_upserted += written_bf["rows_upserted"]
 
         if inc_syms:
             earliest_latest = min(latest_dates[s] for s in inc_syms)
@@ -681,6 +777,8 @@ def _run_cache_sync(args: argparse.Namespace) -> dict:
                 "requested_symbols": len(symbols),
                 "fresh_symbols": len(fresh_syms),
                 "remaining_uncached_symbols": remaining_uncached,
+                "backfill_symbols": len(backfill_syms),
+                "remaining_backfill_symbols": remaining_backfill,
                 "incremental_symbols": len(inc_syms),
                 "skipped_up_to_date": skipped_up_to_date,
                 "fetched_symbols": total_fetched,
@@ -844,8 +942,44 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
     plan_path = out_dir / "web_capture_plan.json"
     plan_path.write_text(json.dumps(web_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    # Generate one-shot Stage 1/3 quick daily brief (heuristic preview for immediate triage)
+    brief_path = None
+    if getattr(args, "export_brief", True):
+        heuristic_reviews = run_heuristic_baseline_reviewer(packet)
+        sel_cfg = SelectionConfig(
+            top_k=min(max(1, args.max_candidates), 10),
+            block_counter_weekly_mtf=profile.block_counter_weekly_mtf,
+            block_counter_market_regime=profile.block_counter_market_regime,
+            default_rr_target=profile.default_rr_target,
+            max_hold_bars=profile.max_hold_bars,
+            min_signal_body_ratio=profile.min_signal_body_ratio,
+            min_signal_close_strength=profile.min_signal_close_strength,
+            max_ema20_extension_atr=profile.max_ema20_extension_atr,
+            require_strong_a_leg=profile.require_strong_a_leg,
+        )
+        sel_top, sel_all = select_candidates(
+            scan_universe,
+            snap_map,
+            heuristic_reviews,
+            review_chart_paths={s.symbol: rc for s, rc, _ in packet_items},
+            config=sel_cfg,
+        )
+        brief_bundle = export_selection_bundle(
+            as_of_date=as_of_str,
+            universe=scan_universe,
+            selected=sel_top,
+            all_evaluated=sel_all,
+            output_dir=out_dir / "quick_brief",
+            render_charts=False,
+            max_hold_bars=profile.max_hold_bars,
+            strategy_profile_name=profile.name,
+            risk_per_trade_pct=profile.risk_per_trade_pct,
+        )
+        brief_path = brief_bundle["selection_report_md"]
+
     summary = {
         "stage": "cache_scan",
+        "strategy_profile": profile.name,
         "as_of_date": as_of_str,
         "overall_market_bias": context_public["overall_market_bias"],
         "market_permission": context_public["permission"],
@@ -855,6 +989,7 @@ def _run_cache_scan(args: argparse.Namespace) -> dict:
         "market_context_json": str(ctx_path),
         "web_capture_plan": str(plan_path),
         "vision_packet": str(packet_path),
+        "daily_brief_md": brief_path,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
@@ -923,6 +1058,10 @@ def _run_benchmark(args: argparse.Namespace) -> dict:
         default_rr_target=rr_target,
         max_hold_bars=max_hold_bars,
         gap_policy=args.gap_policy,
+        min_signal_body_ratio=profile.min_signal_body_ratio,
+        min_signal_close_strength=profile.min_signal_close_strength,
+        max_ema20_extension_atr=profile.max_ema20_extension_atr,
+        require_strong_a_leg=profile.require_strong_a_leg,
         cooldown_bars=args.cooldown_bars,
         mtf_filter=args.mtf_filter,
         commission=args.commission,
@@ -1009,6 +1148,10 @@ def _run_nautilus_verify(args: argparse.Namespace) -> dict:
             default_rr_target=rr_target,
             max_hold_bars=max_hold_bars,
             gap_policy=args.gap_policy,
+            min_signal_body_ratio=profile.min_signal_body_ratio,
+            min_signal_close_strength=profile.min_signal_close_strength,
+            max_ema20_extension_atr=profile.max_ema20_extension_atr,
+            require_strong_a_leg=profile.require_strong_a_leg,
             cooldown_bars=args.cooldown_bars,
             mtf_filter=args.mtf_filter,
         )
@@ -1044,28 +1187,78 @@ def _run_nautilus_verify(args: argparse.Namespace) -> dict:
         respect_gap_skip=not args.allow_gap_fill,
         benchmark_symbol=args.benchmark_symbol.upper(),
         bootstrap_iterations=args.bootstrap_iterations,
+        breakeven_at_r=(
+            args.breakeven_at_r if args.breakeven_at_r is not None else profile.breakeven_at_r
+        ),
+        partial_take_profit_r=(
+            args.partial_tp_r if args.partial_tp_r is not None else profile.partial_take_profit_r
+        ),
+        partial_take_profit_frac=(
+            args.partial_tp_frac if args.partial_tp_frac is not None else profile.partial_take_profit_frac
+        ),
+        trail_ema20_after_r=(
+            args.trail_ema20_after_r
+            if args.trail_ema20_after_r is not None
+            else profile.trail_ema20_after_r
+        ),
+        exit_before_earnings_sessions=(
+            args.exit_before_earnings
+            if args.exit_before_earnings is not None
+            else profile.exit_before_earnings_sessions
+        ),
     )
-    portfolio_out = run_nautilus_portfolio_backtest(contracts, universe, config=port_cfg)
+    earnings_map_nt: dict[str, list[str]] = {}
+    if port_cfg.exit_before_earnings_sessions is not None and not args.prices:
+        latest_dt_nt = max(df.index[-1] for df in universe.values() if not df.empty)
+        cached_meta_nt = load_cached_metadata(Path(args.cache_db).expanduser(), as_of_date=latest_dt_nt)
+        for esym, emeta in cached_meta_nt.items():
+            if emeta.next_earnings_date:
+                earnings_map_nt[esym] = [emeta.next_earnings_date]
+
+    portfolio_out = run_nautilus_portfolio_backtest(
+        contracts,
+        universe,
+        config=port_cfg,
+        earnings_dates_by_symbol=earnings_map_nt or None,
+    )
+    walk_forward_out = None
+    if getattr(args, "walk_forward", False):
+        walk_forward_out = run_nautilus_walk_forward(
+            contracts,
+            universe,
+            config=port_cfg,
+            n_folds=args.walk_forward_folds,
+            earnings_dates_by_symbol=earnings_map_nt or None,
+        )
     artifacts = export_nautilus_verification_bundle(
         args.output_dir,
         portfolio_output=portfolio_out,
         parity_output=parity_out,
+        walk_forward_output=walk_forward_out,
+        render_tearsheet=not getattr(args, "no_tearsheet", False),
     )
     print(
         json.dumps(
             {
                 "stage": "nautilus_verify",
+                "strategy_profile": profile.name,
                 "artifacts": artifacts,
                 "parity_summary": parity_out["summary"] if parity_out else None,
                 "portfolio_metrics": portfolio_out["portfolio_metrics"],
                 "trade_summary": portfolio_out["trade_summary"],
                 "bootstrap_monte_carlo": portfolio_out["bootstrap_monte_carlo"],
+                "walk_forward": walk_forward_out,
             },
             ensure_ascii=False,
             indent=2,
         )
     )
-    return {"artifacts": artifacts, "parity": parity_out, "portfolio": portfolio_out}
+    return {
+        "artifacts": artifacts,
+        "parity": parity_out,
+        "portfolio": portfolio_out,
+        "walk_forward": walk_forward_out,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1186,13 +1379,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ws.add_argument("--reviews", required=True, help="Path to web_reviews.json produced from online chart inspection")
     p_ws.add_argument("--output-dir", default=None)
     p_ws.add_argument("--as-of-date", default=None)
+    p_ws.add_argument("--market-context", default=None, help="Optional market_context.json for causal macro regime gate")
+    p_ws.add_argument("--patterns", default=None, help="Optional comma-separated enabled pattern allowlist")
+    p_ws.add_argument("--strategy-profile", choices=sorted(STRATEGY_PROFILES.keys()), default="default")
     p_ws.add_argument("--top-k", type=int, default=5)
     p_ws.add_argument("--min-space-r", type=float, default=1.0)
     p_ws.add_argument("--min-confidence", type=float, default=0.45)
     p_ws.add_argument("--min-dollar-volume", type=float, default=50_000_000.0)
     p_ws.add_argument("--no-hl-ema-gate", action="store_true")
+    p_ws.add_argument("--allow-counter-weekly", action="store_true")
+    p_ws.add_argument("--allow-counter-market", action="store_true")
     p_ws.add_argument("--strict-2y", action="store_true")
-    p_ws.add_argument("--rr-target", type=float, default=2.0)
+    p_ws.add_argument("--rr-target", type=float, default=None)
     p_ws.add_argument("--allow-missing-screenshots", action="store_true")
 
     # --- fetch-scan (read-only online OHLCV universe pre-scan -> TradingView shortlist) ---
@@ -1261,8 +1459,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
     )
     p_cs.add_argument("--as-of-date", default=None, help="Upper date cutoff YYYY-MM-DD")
+    p_cs.add_argument("--start-date", default=None, help="Explicit lower date bound YYYY-MM-DD for fresh/backfill fetches (e.g. 2018-01-01)")
     p_cs.add_argument("--lookback-days", type=int, default=900)
     p_cs.add_argument("--max-fresh", type=int, default=None, help="Cap uncached symbols fetched per run (e.g. 45 for Tiingo free 50/hr)")
+    p_cs.add_argument("--backfill-before", default=None, help="Extend cached symbols whose earliest bar is after YYYY-MM-DD back to --start-date/--backfill-before")
+    p_cs.add_argument("--max-backfill", type=int, default=None, help="Cap cached symbols backfilled per run")
     p_cs.add_argument("--fresh-only", action="store_true", help="Only fetch uncached fresh symbols; skip incremental updates")
     p_cs.add_argument("--full-refresh", action="store_true", help="Refetch full lookback instead of incremental delta")
     p_cs.add_argument("--fetch-earnings", action="store_true", help="Also sync upcoming Nasdaq public earnings dates")
@@ -1396,6 +1597,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_nt.add_argument("--allow-gap-fill", action="store_true", help="Allow Nautilus native open fill even when gap_policy=skip")
     p_nt.add_argument("--benchmark-symbol", default="SPY")
     p_nt.add_argument("--bootstrap-iterations", type=int, default=2000)
+    p_nt.add_argument("--breakeven-at-r", type=float, default=None, help="Move resting stop to breakeven once bar reaches +N*R")
+    p_nt.add_argument("--partial-tp-r", type=float, default=None, help="Scale out partial position at +N*R")
+    p_nt.add_argument("--partial-tp-frac", type=float, default=None, help="Fraction of shares to scale out at partial TP (default 0.5)")
+    p_nt.add_argument("--trail-ema20-after-r", type=float, default=None, help="Trail Daily EMA20 close stop once trade reaches +N*R")
+    p_nt.add_argument("--exit-before-earnings", type=int, default=None, help="Proactively exit open position N sessions before cached earnings")
+    p_nt.add_argument("--walk-forward", action="store_true", help="Run sequential chronological walk-forward OOS folds")
+    p_nt.add_argument("--walk-forward-folds", type=int, default=4)
+    p_nt.add_argument("--no-tearsheet", action="store_true", help="Skip rendering nautilus_tearsheet.png")
 
     return parser
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from pa_research_backtest._fs import sha256_file
+from pa_research_screener.market_context import alignment_for_direction
 from pa_research_screener.models import (
     H_L_LABELS,
     MARKET_CYCLES,
@@ -75,6 +76,9 @@ class WebChartReview:
     market_cap_usd: float | None = None
     earnings_within_3_sessions: str = "unknown"
     event_context: str = "event_context_pending"
+    market_state: str = "unknown"
+    weekly_trend: str = "unknown"
+    mtf_alignment: str = "unknown"
     order_branch: str = "stop_confirmation"
     a_leg_quality: str = "unknown"
     b_leg_class: str = "unknown"
@@ -140,6 +144,9 @@ class WebChartReview:
                 data.get("earnings_within_3_sessions", "unknown")
             ).strip().lower(),
             event_context=str(data.get("event_context", "event_context_pending")).strip(),
+            market_state=str(data.get("market_state", "unknown")).strip().lower(),
+            weekly_trend=str(data.get("weekly_trend", "unknown")).strip().lower(),
+            mtf_alignment=str(data.get("mtf_alignment", "unknown")).strip().lower(),
             order_branch=str(data.get("order_branch", "stop_confirmation")).strip().lower(),
             a_leg_quality=str(data.get("a_leg_quality", "unknown")).strip().lower(),
             b_leg_class=str(data.get("b_leg_class", "unknown")).strip().lower(),
@@ -221,8 +228,14 @@ class WebSelectionConfig:
     min_avg_20d_dollar_volume_usd: float = 50_000_000.0
     enforce_liquidity_if_present: bool = True
     enforce_hl_ema_gate: bool = True
+    block_counter_weekly_mtf: bool = True
+    block_counter_market_regime: bool = True
+    enabled_patterns: tuple[str, ...] | None = None
     require_two_year_for_actionable: bool = False
     default_rr_target: float = 2.0
+    max_hold_bars: int = 15
+    risk_per_trade_pct: float = 0.01
+    account_equity_usd: float = 100_000.0
 
 
 WEB_REVIEW_SCHEMA: dict[str, Any] = {
@@ -509,10 +522,16 @@ def select_web_candidates(
     *,
     repo_root: Path,
     config: WebSelectionConfig | None = None,
+    market_state_override: str | None = None,
 ) -> tuple[list[WebScreenedCandidate], list[WebScreenedCandidate]]:
     """Apply Brooks hard gates, lineage deduplication, and Top-K ranking directly on web reviews."""
     cfg = config or WebSelectionConfig()
     evaluated: list[WebScreenedCandidate] = []
+    allowed_patterns = (
+        {p.strip().upper() for p in cfg.enabled_patterns if p.strip()}
+        if cfg.enabled_patterns
+        else None
+    )
 
     for rev in reviews:
         sample_id = f"WEB-{rev.as_of_date.replace('-', '')}-{rev.symbol}-{rev.primary_pattern}"
@@ -521,12 +540,33 @@ def select_web_candidates(
         geom = _compute_web_geometry(rev, default_rr_target=cfg.default_rr_target)
         examples = match_brooks_examples(rev.primary_pattern, repo_root, limit=2)
 
+        effective_market_state = (
+            rev.market_state
+            if rev.market_state not in ("", "unknown")
+            else (market_state_override or "unknown").strip().lower()
+        )
+        market_alignment = alignment_for_direction(effective_market_state, rev.direction)
+
+        effective_mtf = rev.mtf_alignment
+        if effective_mtf in ("", "unknown") and rev.weekly_trend in {"bull", "bear", "range"}:
+            if rev.weekly_trend == "range":
+                effective_mtf = "neutral"
+            elif (rev.weekly_trend == "bull" and rev.direction == "long") or (
+                rev.weekly_trend == "bear" and rev.direction == "short"
+            ):
+                effective_mtf = "aligned"
+            elif rev.direction in {"long", "short"}:
+                effective_mtf = "counter"
+
         reasons: list[str] = []
         decision = "actionable"
 
         if rev.primary_pattern == "NONE" or rev.direction == "no_valid_direction":
             decision = "rejected"
             reasons.append("no_valid_pattern_or_direction")
+        elif allowed_patterns is not None and rev.primary_pattern not in allowed_patterns:
+            decision = "rejected"
+            reasons.append(f"pattern_not_in_profile:{rev.primary_pattern}")
         elif (
             cfg.enforce_liquidity_if_present
             and rev.avg_20d_dollar_volume_usd is not None
@@ -554,6 +594,14 @@ def select_web_candidates(
                 decision = "observation_only"
                 reasons.append(f"confidence_below_min:{rev.confidence:.2f}<{cfg.min_confidence:.2f}")
 
+        if decision == "actionable" and cfg.block_counter_weekly_mtf and effective_mtf == "counter":
+            decision = "valid_no_trade"
+            reasons.append("counter_weekly_mtf")
+
+        if decision == "actionable" and cfg.block_counter_market_regime and market_alignment == "counter":
+            decision = "valid_no_trade"
+            reasons.append(f"counter_market_regime:{effective_market_state}")
+
         if decision == "actionable" and geom is not None:
             if geom.pre_entry_space_R < cfg.min_space_r:
                 decision = "valid_no_trade"
@@ -564,17 +612,21 @@ def select_web_candidates(
         if decision == "actionable":
             reasons.append("all_hard_gates_passed")
 
-        score = rev.confidence * 0.52
+        score = rev.confidence * 0.50
         if geom is not None and geom.pre_entry_space_R > 0:
-            score += min(geom.pre_entry_space_R, 3.0) / 3.0 * 0.22
+            score += min(geom.pre_entry_space_R, 3.0) / 3.0 * 0.20
         if geom is not None and geom.meta_confluence == "present":
-            score += 0.10
+            score += 0.09
         if rev.daily_context_window == ">=2y":
-            score += 0.06
+            score += 0.05
         if rev.a_leg_quality == "strong":
             score += 0.05
         if rev.b_leg_class == "controlled":
             score += 0.05
+        if effective_mtf == "aligned":
+            score += 0.03
+        if market_alignment == "aligned":
+            score += 0.03
         rank_score = round(min(1.0, score), 4)
 
         evaluated.append(

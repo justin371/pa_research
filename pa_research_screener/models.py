@@ -269,6 +269,10 @@ class QuantSnapshot:
     metadata: SymbolMetadata
     weekly_context: dict[str, Any] | None = None
     mtf_alignment: str = "unknown"
+    signal_body_ratio: float = 0.0
+    signal_close_pos: float = 0.5
+    volume_ratio_20: float = 1.0
+    ema20_distance_atr: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -305,6 +309,10 @@ class QuantSnapshot:
             "metadata": self.metadata.to_dict(),
             "weekly_context": dict(self.weekly_context) if self.weekly_context is not None else None,
             "mtf_alignment": self.mtf_alignment,
+            "signal_body_ratio": self.signal_body_ratio,
+            "signal_close_pos": self.signal_close_pos,
+            "volume_ratio_20": self.volume_ratio_20,
+            "ema20_distance_atr": self.ema20_distance_atr,
         }
 
     @classmethod
@@ -355,6 +363,10 @@ class QuantSnapshot:
                 else None
             ),
             mtf_alignment=str(data.get("mtf_alignment", "unknown")),
+            signal_body_ratio=float(data.get("signal_body_ratio", 0.0)),
+            signal_close_pos=float(data.get("signal_close_pos", 0.5)),
+            volume_ratio_20=float(data.get("volume_ratio_20", 1.0)),
+            ema20_distance_atr=float(data.get("ema20_distance_atr", 0.0)),
         )
 
 
