@@ -11,6 +11,7 @@ from pa_research_screener.benchmark import (
 from pa_research_screener.cache_store import (
     DEFAULT_CACHE_DB,
     get_cache_stats,
+    get_earliest_bar_dates,
     get_latest_bar_dates,
     import_csv_to_cache,
     load_cached_metadata,
@@ -56,9 +57,11 @@ from pa_research_screener.nautilus_verifier import (
     compute_bootstrap_and_monte_carlo,
     export_nautilus_verification_bundle,
     is_nautilus_available,
+    render_nautilus_tearsheet_png,
     render_nautilus_verification_markdown,
     replay_contract_in_nautilus,
     run_nautilus_portfolio_backtest,
+    run_nautilus_walk_forward,
     verify_contracts_with_nautilus,
 )
 from pa_research_screener.prefilter import PrefilterConfig, analyze_symbol_as_of, run_prefilter
@@ -158,6 +161,7 @@ __all__ = [
     "export_selection_bundle",
     "export_web_selection_bundle",
     "get_cache_stats",
+    "get_earliest_bar_dates",
     "get_latest_bar_dates",
     "get_symbol_sector",
     "import_csv_to_cache",
@@ -172,6 +176,7 @@ __all__ = [
     "load_web_reviews",
     "normalize_watchlist_token",
     "render_benchmark_markdown",
+    "render_nautilus_tearsheet_png",
     "render_nautilus_verification_markdown",
     "replay_ai_contract",
     "replay_ai_contracts",
@@ -181,6 +186,7 @@ __all__ = [
     "resolve_strategy_profile",
     "run_heuristic_baseline_reviewer",
     "run_nautilus_portfolio_backtest",
+    "run_nautilus_walk_forward",
     "run_prefilter",
     "run_rolling_blind_benchmark",
     "select_candidates",

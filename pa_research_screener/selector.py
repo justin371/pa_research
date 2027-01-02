@@ -34,6 +34,15 @@ class StrategyProfile:
     risk_per_trade_pct: float = 0.01
     max_open_positions: int = 5
     max_per_sector: int = 2
+    min_signal_body_ratio: float = 0.0
+    min_signal_close_strength: float = 0.0
+    max_ema20_extension_atr: float | None = None
+    require_strong_a_leg: bool = False
+    breakeven_at_r: float | None = None
+    partial_take_profit_r: float | None = None
+    partial_take_profit_frac: float = 0.5
+    trail_ema20_after_r: float | None = None
+    exit_before_earnings_sessions: int | None = None
 
 
 STRATEGY_PROFILES: dict[str, StrategyProfile] = {
@@ -53,8 +62,9 @@ STRATEGY_PROFILES: dict[str, StrategyProfile] = {
     "bop_swing": StrategyProfile(
         name="bop_swing",
         description=(
-            "NautilusTrader-validated Breakout Pullback (BOP) swing profile: "
-            "Macro Regime + Weekly MTF gates, 2.5R target, 25-bar hold, 3-bar entry expiry, 1.0% risk / 5 max slots."
+            "Breakout Pullback (BOP) swing profile with Macro Regime + Weekly MTF gates, "
+            "2.5R target, 25-bar hold, 3-bar entry expiry, 1.0% risk / 5 max slots. "
+            "Requires Stage 2 visual review to filter climactic EMA20 overextension and range traps."
         ),
         enabled_patterns=("BOP",),
         default_rr_target=2.5,
@@ -70,7 +80,8 @@ STRATEGY_PROFILES: dict[str, StrategyProfile] = {
         name="bop_swing_growth",
         description=(
             "Higher-sizing BOP swing profile (1.5% risk / 6 max slots) with identical "
-            "Macro Regime + Weekly MTF gates, 2.5R target, 25-bar hold, and 3-bar entry expiry."
+            "Macro Regime + Weekly MTF gates, 2.5R target, 25-bar hold, and 3-bar entry expiry. "
+            "Requires Stage 2 visual review."
         ),
         enabled_patterns=("BOP",),
         default_rr_target=2.5,
@@ -81,6 +92,84 @@ STRATEGY_PROFILES: dict[str, StrategyProfile] = {
         risk_per_trade_pct=0.015,
         max_open_positions=6,
         max_per_sector=2,
+    ),
+    "abc_pullback": StrategyProfile(
+        name="abc_pullback",
+        description=(
+            "Signal-bar purified ABC_CONT (H1/H2/L1/L2) trend-continuation profile: requires strong A-leg, "
+            "controlled B-leg, signal body>=0.45, close strength>=0.65, EMA20 ext<=2.2 ATR, 2.5R / 25d hold "
+            "(3/4 positive Walk-Forward folds on 349-stock NautilusTrader benchmark)."
+        ),
+        enabled_patterns=("ABC_CONT",),
+        default_rr_target=2.5,
+        max_hold_bars=25,
+        entry_expiry_bars=3,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.01,
+        max_open_positions=5,
+        max_per_sector=2,
+        min_signal_body_ratio=0.45,
+        min_signal_close_strength=0.65,
+        max_ema20_extension_atr=2.2,
+        require_strong_a_leg=True,
+    ),
+    "failed_bo_reversal": StrategyProfile(
+        name="failed_bo_reversal",
+        description=(
+            "Signal-bar purified FAILED_BREAKOUT profile: requires body>=0.45, close strength>=0.65, "
+            "2.0R / 15d hold, Macro & Weekly MTF gates (3/4 positive WF folds, low 2.78% Max DD on 349-stock benchmark)."
+        ),
+        enabled_patterns=("FAILED_BREAKOUT",),
+        default_rr_target=2.0,
+        max_hold_bars=15,
+        entry_expiry_bars=3,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.01,
+        max_open_positions=5,
+        max_per_sector=2,
+        min_signal_body_ratio=0.45,
+        min_signal_close_strength=0.65,
+    ),
+    "channel_swing": StrategyProfile(
+        name="channel_swing",
+        description=(
+            "Signal-bar purified CHANNEL continuation profile: requires body>=0.40, close strength>=0.60, "
+            "EMA20 ext<=2.2 ATR, 2.5R / 25d hold, Macro & Weekly MTF gates (3/4 positive WF folds on 349-stock benchmark)."
+        ),
+        enabled_patterns=("CHANNEL",),
+        default_rr_target=2.5,
+        max_hold_bars=25,
+        entry_expiry_bars=3,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.01,
+        max_open_positions=5,
+        max_per_sector=2,
+        min_signal_body_ratio=0.40,
+        min_signal_close_strength=0.60,
+        max_ema20_extension_atr=2.2,
+    ),
+    "multi_pa_purified": StrategyProfile(
+        name="multi_pa_purified",
+        description=(
+            "Diversified multi-pattern purified preset combining ABC_CONT + CHANNEL + FAILED_BREAKOUT "
+            "with strict signal-bar body/close quality, EMA20 extension cap, and Macro/Weekly gates."
+        ),
+        enabled_patterns=("ABC_CONT", "CHANNEL", "FAILED_BREAKOUT"),
+        default_rr_target=2.5,
+        max_hold_bars=25,
+        entry_expiry_bars=3,
+        block_counter_weekly_mtf=True,
+        block_counter_market_regime=True,
+        risk_per_trade_pct=0.01,
+        max_open_positions=5,
+        max_per_sector=2,
+        min_signal_body_ratio=0.45,
+        min_signal_close_strength=0.65,
+        max_ema20_extension_atr=2.2,
+        require_strong_a_leg=True,
     ),
 }
 
@@ -108,6 +197,10 @@ class SelectionConfig:
     default_rr_target: float = 2.0
     max_hold_bars: int = 15
     default_gap_policy: str = "skip"
+    min_signal_body_ratio: float = 0.0
+    min_signal_close_strength: float = 0.0
+    max_ema20_extension_atr: float | None = None
+    require_strong_a_leg: bool = False
 
 
 def evaluate_hl_ema_slope_gate(quant: QuantSnapshot, review: VisionReview) -> str:
@@ -223,6 +316,39 @@ def select_candidates(
             if review.confidence < cfg.min_confidence:
                 decision = "observation_only"
                 reasons.append(f"confidence_below_min:{review.confidence:.2f}<{cfg.min_confidence:.2f}")
+            if cfg.min_signal_body_ratio > 0.0 and quant.signal_body_ratio < cfg.min_signal_body_ratio:
+                decision = "observation_only"
+                reasons.append(
+                    f"weak_signal_bar_body:{quant.signal_body_ratio:.2f}<{cfg.min_signal_body_ratio:.2f}"
+                )
+            if cfg.min_signal_close_strength > 0.0:
+                close_strength = (
+                    quant.signal_close_pos
+                    if review.direction == "long"
+                    else (1.0 - quant.signal_close_pos)
+                )
+                if close_strength < cfg.min_signal_close_strength:
+                    decision = "observation_only"
+                    reasons.append(
+                        f"weak_signal_bar_close:{close_strength:.2f}<{cfg.min_signal_close_strength:.2f}"
+                    )
+            if cfg.max_ema20_extension_atr is not None:
+                signed_ext = (
+                    quant.ema20_distance_atr
+                    if review.direction == "long"
+                    else -quant.ema20_distance_atr
+                )
+                if signed_ext > cfg.max_ema20_extension_atr:
+                    decision = "observation_only"
+                    reasons.append(
+                        f"ema20_overextended:{signed_ext:.2f}ATR>{cfg.max_ema20_extension_atr:.2f}ATR"
+                    )
+            if cfg.require_strong_a_leg and review.primary_pattern == "ABC_CONT":
+                if review.a_leg_quality != "strong" or review.b_leg_class != "controlled":
+                    decision = "observation_only"
+                    reasons.append(
+                        f"abc_leg_quality_gate:a={review.a_leg_quality},b={review.b_leg_class}"
+                    )
 
         # 3. Hard trade-veto gates (counter-Weekly MTF, counter-Market Regime & >= 1R pre-entry space)
         if decision == "actionable" and cfg.block_counter_weekly_mtf and review_mtf_alignment == "counter":

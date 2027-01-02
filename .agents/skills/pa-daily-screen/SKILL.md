@@ -36,16 +36,28 @@ visual inspection and programmatic hard-gate selection (`scripts/pa_screener.py`
 Prefer the **incremental local SQLite cache** workflow (`cache-sync` -> `cache-scan`) so scanning
 the expanded 350+ liquid US universe + causal `SPY`/`QQQ`/`IWM` & 12 Sector ETF regimes takes <2s:
 ```powershell
+# Incremental sync (use --max-fresh 45 --fresh-only for Tiingo 50 req/hr free batches; --start-date 2018-01-01 --backfill-before 2018-06-01 to deepen history)
 python scripts/pa_screener.py cache-sync --source auto --preset expanded --as-of-date <YYYY-MM-DD> --fetch-earnings
-python scripts/pa_screener.py cache-scan --as-of-date <YYYY-MM-DD> --output-dir <run_dir> --max-candidates 12
+
+# Recommended NautilusTrader-calibrated BOP swing scan (auto-exports 3-panel charts + daily quick_brief/selection_report.md)
+python scripts/pa_screener.py cache-scan --strategy-profile bop_swing --with-weekly-panel --as-of-date <YYYY-MM-DD> --output-dir <run_dir> --max-candidates 12
 ```
 (`--source auto` tries **Futu WebAPI** -> **Tiingo** `TIINGO_API_KEY` -> **Polygon** `POLYGON_API_KEY`
 -> local **Futu OpenD** `127.0.0.1:11111` -> public endpoints; or seed offline via `--import-csv`.)
+- **Strategy profiles (`--strategy-profile`)**:
+  - `bop_swing` / `bop_swing_growth`: Breakout Pullback (`BOP`) + Macro Regime (`SPY`/`QQQ`/`IWM`) & Weekly MTF hard gates + `2.5R` target + `25`-bar max hold + `3`-bar entry expiry. **Always pair with Stage 2 AI visual review** to filter climactic EMA20 overextension and range traps (30-chart blind visual A/B showed `+0.512R` separation between `KEEP` and `REJECT`).
+  - `abc_pullback`: Signal-bar purified `ABC_CONT` (strong A-leg, controlled B-leg, body `>= 0.45`, close strength `>= 0.65`, EMA20 extension `<= 2.2 ATR`; `3/4` Walk-Forward positive folds on 349-stock benchmark).
+  - `failed_bo_reversal`: Signal-bar purified `FAILED_BREAKOUT` (body `>= 0.45`, close strength `>= 0.65`, `2.0R` / `15`-bar hold; `3/4` Walk-Forward positive folds, low `2.78%` Max DD).
+  - `channel_swing`: Signal-bar purified `CHANNEL` continuation (body `>= 0.40`, close strength `>= 0.60`, EMA20 extension `<= 2.2 ATR`; `3/4` Walk-Forward positive folds).
+  - `multi_pa_purified`: Diversified combination of purified `ABC_CONT` + `CHANNEL` + `FAILED_BREAKOUT`.
+  - `default`: General multi-pattern screening across all 16 registered pattern families (`--max-phase 2` default) with Weekly MTF & Macro Regime hard gates.
 - **If `cache-scan` (or one-shot `fetch-scan`) succeeds (exit 0)**: read `<run_dir>/market_context.json`
-  for the causal market/sector regime and `<run_dir>/web_capture_plan.json` for the shortlisted
+  for the causal market/sector regime, `<run_dir>/quick_brief/selection_report.md` for the Stage 1
+  research position-sizing cheat-sheet, and `<run_dir>/web_capture_plan.json` for the shortlisted
   tickers, TradingView URLs, sector tags, earnings flags, causal **Weekly+Daily** alignment
-  (`mtf_alignment`, `weekly_context` — note `select`/`benchmark` block `counter` Weekly-trend
-  setups by default as `valid_no_trade` unless `--allow-counter-weekly` is explicitly passed), and Stage 1 coarse Brooks hints across all 16 registered
+  (`mtf_alignment`, `weekly_context` — note `select`/`web-select`/`benchmark` block `counter`
+  Weekly-trend and `counter` Macro-regime setups by default as `valid_no_trade` unless
+  `--allow-counter-weekly` / `--allow-counter-market` are explicitly passed), and Stage 1 coarse Brooks hints across all 16 registered
   pattern families (`--max-phase 2` default: Phase 1 `ABC_CONT`/`BOP`/`H3_L3`/`RANGE_EDGE`/`FAILED_BREAKOUT`
   + Phase 2 `MTR`/`FINAL_FLAG`/`CHANNEL`/`INSIDE_BAR_2BR`/`TRIANGLE`/`DOUBLE_TOP_BOTTOM`/`HEAD_SHOULDERS`/`VCP`/`OPENING_REVERSAL`).
 - **If online sync is unavailable (no cached DB and network/provider unreachable)**: immediately
@@ -80,11 +92,15 @@ shortlisted symbol on TradingView (`https://www.tradingview.com/chart/?symbol=<S
    - `market_cycle`, `direction`, `primary_pattern`, `internal_label`, `ema20_slope`, `ema50_slope`
    - `entry_price`, `structural_stop`, `first_obstacle`, `first_obstacle_label`, `price_precision`
    - `visual_evidence`, `competing_hypothesis`, `invalidation_condition`, `brooks_comparison`
-2. Run the programmatic gatekeeper & report generator:
+2. Run the programmatic gatekeeper & report generator (passes Macro Regime & Weekly MTF gates + profile preset automatically when `market_context.json` sits next to `web_reviews.json` or is passed via `--market-context`):
 ```powershell
-python scripts/pa_screener.py web-select --reviews <run_dir>/web_reviews.json --output-dir <run_dir> --top-k 5
+python scripts/pa_screener.py web-select --reviews <run_dir>/web_reviews.json --strategy-profile bop_swing --output-dir <run_dir> --top-k 5
 ```
-3. Present the concise final report to the user:
+3. Optional independent offline verification & tearsheet check (`nautilus_trader` installed):
+```powershell
+python scripts/pa_screener.py nautilus-verify --strategy-profile bop_swing --walk-forward --output-dir <run_dir>/nautilus_verify
+```
+4. Present the concise final report to the user:
    - Top **3–5 actionable** candidates (fewer if fewer pass all hard gates — never pad the list!)
    - Exact TradingView chart links, market cycle, pattern/label, entry/stop/first-obstacle/space R,
      competing hypothesis, invalidation condition, and any `valid_no_trade` / `observation_only` notes

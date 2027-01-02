@@ -208,6 +208,29 @@ def get_latest_bar_dates(
         return {str(sym): str(dt) for sym, dt in cur.fetchall() if dt}
 
 
+def get_earliest_bar_dates(
+    db_path: str | Path,
+    symbols: Sequence[str] | None = None,
+) -> dict[str, str]:
+    """Return mapping of symbol -> earliest cached bar_date ('YYYY-MM-DD')."""
+    path = Path(db_path).expanduser()
+    if not path.is_file():
+        return {}
+    with _connect(path) as conn:
+        if symbols:
+            clean = [s.strip().upper() for s in symbols if s.strip()]
+            if not clean:
+                return {}
+            placeholders = ",".join("?" for _ in clean)
+            cur = conn.execute(
+                f"SELECT symbol, MIN(bar_date) FROM daily_bars WHERE symbol IN ({placeholders}) GROUP BY symbol",
+                clean,
+            )
+        else:
+            cur = conn.execute("SELECT symbol, MIN(bar_date) FROM daily_bars GROUP BY symbol")
+        return {str(sym): str(dt) for sym, dt in cur.fetchall() if dt}
+
+
 def load_universe_from_cache(
     db_path: str | Path,
     *,

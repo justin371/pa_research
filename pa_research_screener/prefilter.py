@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -10,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from pa_research_screener.data_loader import slice_as_of
+from pa_research_screener.market_context import alignment_for_direction
 from pa_research_screener.features import (
     classify_ema_slope,
     classify_market_cycle,
@@ -104,7 +106,19 @@ def analyze_symbol_as_of(
         else:
             price_vs_ema20 = "at_ema20"
     else:
+        diff_ema20 = 0.0
         price_vs_ema20 = "unknown"
+
+    latest_range = max(latest_high - latest_low, 0.0)
+    signal_body_ratio = (
+        abs(latest_close - latest_open) / latest_range if latest_range > 1e-12 else 0.0
+    )
+    signal_close_pos = (
+        (latest_close - latest_low) / latest_range if latest_range > 1e-12 else 0.5
+    )
+    vol_tail_20 = volumes[-min(20, bar_count) :]
+    avg_20d_vol = float(np.mean(vol_tail_20)) if vol_tail_20.size else 0.0
+    volume_ratio_20 = (latest_vol / avg_20d_vol) if avg_20d_vol > 1e-9 else 1.0
 
     overlap_20 = compute_overlap_ratio(bars, 20)
     body_10 = compute_body_ratio(bars, 10)
@@ -201,7 +215,24 @@ def analyze_symbol_as_of(
     top_hint_score = hints[0].score if hints else 0.0
     cycle_bonus = 0.08 if market_cycle in {"strong_bull_trend", "strong_bear_trend", "broad_bull_channel", "broad_bear_channel"} else 0.03
     context_bonus = 0.05 if daily_context_window == ">=2y" else 0.0
-    prefilter_score = round(top_hint_score + cycle_bonus + context_bonus + mtf_delta, 4)
+    market_delta = 0.0
+    if hints:
+        mkt_align = alignment_for_direction(meta.market_state, hints[0].direction)
+        if mkt_align == "aligned":
+            market_delta = 0.05
+        elif mkt_align == "counter":
+            market_delta = -0.10
+    sig_close_dir = (
+        signal_close_pos
+        if (not hints or hints[0].direction != "short")
+        else (1.0 - signal_close_pos)
+    )
+    quality_tiebreak = 0.02 * signal_body_ratio + 0.015 * sig_close_dir
+    liq_tiebreak = min(0.02, math.log10(max(avg_20d_dv, 1.0)) * 0.0018)
+    prefilter_score = round(
+        top_hint_score + cycle_bonus + context_bonus + mtf_delta + market_delta + quality_tiebreak + liq_tiebreak,
+        4,
+    )
 
     return QuantSnapshot(
         symbol=symbol,
@@ -237,6 +268,10 @@ def analyze_symbol_as_of(
         metadata=meta,
         weekly_context=weekly_ctx.to_dict() if weekly_ctx is not None else None,
         mtf_alignment=mtf_alignment,
+        signal_body_ratio=round(signal_body_ratio, 4),
+        signal_close_pos=round(signal_close_pos, 4),
+        volume_ratio_20=round(volume_ratio_20, 4),
+        ema20_distance_atr=round(diff_ema20, 4),
     )
 
 
@@ -264,7 +299,15 @@ def run_prefilter(
         if snap is not None:
             snapshots.append(snap)
 
-    snapshots.sort(key=lambda item: (item.prefilter_passed, item.prefilter_score, item.symbol), reverse=True)
+    snapshots.sort(
+        key=lambda item: (
+            item.prefilter_passed,
+            item.prefilter_score,
+            item.avg_20d_dollar_volume_usd,
+            item.symbol,
+        ),
+        reverse=True,
+    )
     passed = [item for item in snapshots if item.prefilter_passed]
     if cfg.max_candidates > 0:
         passed = passed[: cfg.max_candidates]
